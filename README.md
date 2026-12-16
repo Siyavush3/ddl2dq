@@ -1,23 +1,26 @@
-# ddl2dq
+<p align="center"><img src="docs/logo.png" width="96" alt="ddl2dq logo"></p>
 
-**Data quality checks from your DDL and pipeline graph.** ddl2dq reads
-`CREATE TABLE` statements for ClickHouse, PostgreSQL and Greenplum, and the
-graph of your Airflow DAGs. It writes ready checks:
+<h1 align="center">ddl2dq</h1>
 
-- SQL, one query per table, for `ClickHouseOperator`, `PostgresOperator` or
-  `SQLCheckOperator`;
-- dbt `sources` with data tests;
-- SodaCL `checks.yml`;
-- a Markdown checklist for a pull request comment;
-- an HTML report to read in a browser (light and dark).
+<p align="center">
+Data quality checks from your <code>CREATE TABLE</code> statements and the graph of your Airflow DAGs.<br>
+ClickHouse, PostgreSQL, Greenplum. SQL, dbt, SodaCL, a Markdown checklist and an HTML report.<br>
+Offline. No database connection. A desktop app and a small command line tool.
+</p>
 
-There is a desktop app (Windows installer, Linux, macOS) and a command line
-tool. Both are small programs in C++17. It needs no database connection, no
-network and no Python. It reads files only and never runs them.
+<p align="center">
+<a href="https://github.com/Siyavush3/ddl2dq/actions/workflows/ci.yml"><img src="https://github.com/Siyavush3/ddl2dq/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+<a href="https://github.com/Siyavush3/ddl2dq/releases/latest"><img src="https://img.shields.io/github/v/release/Siyavush3/ddl2dq" alt="Release"></a>
+<a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT"></a>
+</p>
 
-[Русская версия](README.ru.md)
+<p align="center"><b>English</b> · <a href="README.ru.md">Русский</a> · <a href="docs/ru/README.md">Документация на русском</a></p>
 
-## Why
+---
+
+![ddl2dq app](docs/images/app-en-report.png)
+
+## What it does
 
 A new table usually gets its checks late, after the first incident. Most of
 these checks are already written in the DDL: the primary key, `NOT NULL`, the
@@ -25,23 +28,91 @@ these checks are already written in the DDL: the primary key, `NOT NULL`, the
 and the lineage says which table is a source and which is a final mart.
 ddl2dq turns that into checks, so a reviewer sees them in the same pull request.
 
-## Quick start
+* **From the DDL.** Uniqueness, NULL share, ClickHouse placeholders (`''`, `0`,
+  `1970-01-01`), unmerged duplicates in `ReplacingMergeTree`, accepted values
+  from `Enum` and `CHECK`, freshness, schema.
+* **From the pipeline graph.** Table roles (source, intermediate, final), the
+  freshness SLA from the DAG schedule, row counts against the source for direct
+  copies, the daily volume of final tables. The graph comes from the built-in
+  [dag2drawio](https://github.com/Siyavush3/dag2drawio) core or from its JSON.
+* **With a reason for each check.** Every check says where it came from:
+  "`PRIMARY KEY`", "ReplacingMergeTree merges rows by ORDER BY (order_id)",
+  "schedule `0 3 * * *` + 25%". Checks that the database already enforces are
+  listed, but the SQL does not spend time on them.
+* **Your policy.** Thresholds, keys, copies and exclusions go to one
+  `dq-rules.yml` ([example](examples/dq-rules.yml)).
+
+You get five outputs in `dq-checks/`:
+
+| File | What it is | Use it in |
+|---|---|---|
+| `sql/<schema.table>.sql` | One query per table, all metrics in one pass, one `ok_*` column per check | `SQLCheckOperator`, `ClickHouseOperator`, `PostgresOperator`, a dashboard |
+| `dbt/dq_sources.yml` | dbt sources with `unique`, `not_null`, `accepted_values`, `freshness`, `dbt_utils` tests | `dbt test`, `dbt source freshness` |
+| `soda/<schema>.yml` | SodaCL: `row_count`, `duplicate_count`, `missing_*`, `invalid_*`, `freshness`, `schema` | `soda scan` |
+| `dq-checklist.md` | Checklist with a reason for each check | a pull request comment |
+| `dq-report.html` | The same as a report, light or dark like the system | a browser, a wiki, an email |
+
+<table>
+<tr>
+<td><img src="docs/images/app-en-dark.png" alt="Dark theme"></td>
+<td><img src="docs/images/app-en-tables.png" alt="A table with its SQL"></td>
+</tr>
+<tr>
+<td align="center">Dark theme</td>
+<td align="center">A table, its checks and its SQL</td>
+</tr>
+</table>
+
+## Why it is safe and light
+
+* **Nothing is executed.** DDL and DAG files are only read. The DAG code is
+  never imported or run, so no Airflow, Python or database is needed.
+* **Nothing leaves your computer.** No network calls, no telemetry, no API keys.
+  The checks run later, in your database, by your scheduler.
+* **Light.** The core is plain C++17 with no third-party libraries; the app uses Qt.
+  Any PC with 4 GB of RAM is enough.
+
+## Install
+
+Download a file from the [latest release](https://github.com/Siyavush3/ddl2dq/releases/latest):
+
+| System | File | Notes |
+|---|---|---|
+| Windows 10/11 64-bit | `ddl2dq-<ver>-setup-x64.exe` | Installer: app and command line tool. Optional PATH entry and "Data quality checks with ddl2dq" in the folder context menu. No admin rights needed. |
+| Windows 7/8/10 32-bit | `ddl2dq-<ver>-setup-x86.exe` | The same app built with Qt 5.15 for old systems. |
+| Windows portable | `ddl2dq-<ver>-win64.zip` / `-win32.zip` | Unpack and run `bin\ddl2dq-gui.exe`. |
+| Debian / Ubuntu 22.04+ | `ddl2dq_<ver>_amd64.deb` | `sudo apt install ./ddl2dq_<ver>_amd64.deb` |
+| Linux, other | `ddl2dq-<ver>-Linux.tar.gz` | The app needs Qt 6 from your distribution. |
+| macOS 12+ | `ddl2dq-<ver>-Darwin.tar.gz` | `ddl2dq.app` and the command line tool. Intel and Apple Silicon. |
+| Command line only | `ddl2dq-windows-x64.exe`, `ddl2dq-linux-x64`, `ddl2dq-macos` | A single file. |
+
+The Windows builds include Qt and the runtime. You do not need to install anything else.
+
+## Usage
+
+### The app
+
+1. Start **ddl2dq**. Drag the folders with `CREATE TABLE` files onto the window,
+   or press **Add folder...**.
+2. Optional: choose the folder with your DAGs (or a dag2drawio JSON) and a
+   `dq-rules.yml`. **New dq-rules.yml...** writes a commented template.
+3. Press **Generate checks** (F5). The files are written, and the report appears in the window.
+4. **Tables** shows the checks and the SQL of each table, **Files** everything that was written.
+5. **Copy Markdown for the pull request** puts the checklist on the clipboard.
+   **Open in browser** opens `dq-report.html`.
+
+The interface is in English and Russian (**Language**), with light and dark
+themes (**Theme**; "As in the system" follows Windows and macOS). You can also
+right-click a folder in Explorer and choose **Data quality checks with ddl2dq**.
+
+### Command line
 
 ```
-ddl2dq ddl/                                 # checks from the DDL only
-ddl2dq ddl/ -p dags/ -r dq-rules.yml        # + roles and schedules from the DAGs
-ddl2dq ddl/ -g graph.json -f md -o - --tables "dm.*" > comment.md
+ddl2dq ddl/                                   # checks from the DDL only
+ddl2dq ddl/ -p dags/ -r dq-rules.yml          # + roles and schedules from the DAGs
+ddl2dq ddl/ -g graph.json -f sql --check-only # SQL for SQLCheckOperator
+ddl2dq ddl/ -p dags/ -f md -o - --tables "dm.*" > comment.md
 ```
-
-Output in `dq-checks/`:
-
-| File | What it is |
-|---|---|
-| `sql/<schema.table>.sql` | One query per table. All metrics in one pass, one `ok_*` column per check |
-| `dbt/dq_sources.yml` | dbt sources: `unique`, `not_null`, `accepted_values`, `freshness`, `dbt_utils` tests |
-| `soda/<schema>.yml` | SodaCL: `row_count`, `duplicate_count`, `missing_*`, `invalid_*`, `freshness`, `schema` |
-| `dq-checklist.md` | Checklist for the pull request, with a reason for each check |
-| `dq-report.html` | The same as a report for a browser, follows the light or dark system theme |
 
 Try it on the examples in this repository:
 
@@ -49,23 +120,47 @@ Try it on the examples in this repository:
 ddl2dq examples/ddl -p examples/pipelines -r examples/dq-rules.yml
 ```
 
-## Desktop app
+```
+ddl2dq [options] DDL...
+  -g, --graph FILE      dag2drawio JSON (dag2drawio PROJECT -f json -o graph.json)
+  -p, --project DIR     read DAGs and SQL from DIR with the built-in dag2drawio core
+  -r, --rules FILE      dq-rules.yml
+  -f, --format LIST     sql,dbt,soda,md,html (default: all five)
+  -o, --output DIR      output folder (default: dq-checks); "-" prints one format
+  -t, --tables LIST     only these tables (* and ? allowed)
+  -d, --dialect NAME    clickhouse, postgres or greenplum
+      --check-only      SQL returns only the ok_* columns
+      --lang en|ru      language of the checklist and the report
+```
 
-`ddl2dq-gui` (Start menu: **ddl2dq**) does the same as the command line tool:
+Exit code: 0 success, 1 error, 2 bad arguments.
 
-1. Drop the folders with `CREATE TABLE` files into the window.
-2. Optional: choose the folder with your DAGs and a `dq-rules.yml`
-   (**New dq-rules.yml...** writes a commented template).
-3. Press **Generate checks** (F5).
+### Checks in every pull request
 
-The **Report** tab shows every table with its checks and the reason for each
-one. **Tables** shows the SQL of the selected table, **Files** everything that
-was written. **Copy Markdown for the pull request** puts the checklist on the
-clipboard. The app has English and Russian, and light and dark themes
-(menu **Theme**; "As in the system" follows Windows and macOS).
+```yaml
+- name: Data quality checks
+  run: |
+    curl -sLo ddl2dq https://github.com/Siyavush3/ddl2dq/releases/latest/download/ddl2dq-linux-x64
+    chmod +x ddl2dq
+    ./ddl2dq ddl/ -p dags/ -r dq-rules.yml -o dq-checks
+    ./ddl2dq ddl/ -p dags/ -f md -o - --tables "$CHANGED_TABLES" > dq-comment.md
+```
 
-The Windows installer can add the command line tool to `PATH` and a
-"Data quality checks with ddl2dq" item to the folder menu in Explorer.
+## Run in Airflow
+
+```python
+from airflow.providers.common.sql.operators.sql import SQLCheckOperator
+
+check_orders = SQLCheckOperator(
+    task_id="dq_dm_orders",
+    conn_id="clickhouse",
+    sql="dq-checks/sql/dm.orders.sql",   # generated with --check-only
+)
+```
+
+`SQLCheckOperator` fails the task if any value of the first row is false.
+Generate with `--check-only` so the query returns only the `ok_*` columns.
+Without it the query also returns the metrics, which is useful for a dashboard.
 
 ## What is checked
 
@@ -103,7 +198,7 @@ Checks that the database already enforces (`NOT NULL`, `PRIMARY KEY` in
 PostgreSQL, `CHECK`, `Enum`) are listed in the checklist and in dbt/Soda, but
 the SQL does not spend time on them.
 
-Each SQL file has a comment with the reason for every check:
+Each SQL file starts with a comment with the reason for every check:
 
 ```sql
 -- dm.orders (clickhouse), final table
@@ -149,61 +244,6 @@ tables:
 
 The reference (in Russian): [docs/ru/rules.md](docs/ru/rules.md).
 
-## Run in Airflow
-
-```python
-from airflow.providers.common.sql.operators.sql import SQLCheckOperator
-
-check_orders = SQLCheckOperator(
-    task_id="dq_dm_orders",
-    conn_id="clickhouse",
-    sql="dq-checks/sql/dm.orders.sql",   # generated with --check-only
-)
-```
-
-`SQLCheckOperator` fails the task if any value of the first row is false.
-Generate with `--check-only` so the query returns only the `ok_*` columns.
-Without it the query also returns the metrics, which is useful for a dashboard.
-
-## Options
-
-```
-ddl2dq [options] DDL...
-  -g, --graph FILE      dag2drawio JSON (dag2drawio PROJECT -f json -o graph.json)
-  -p, --project DIR     read DAGs and SQL from DIR with the built-in dag2drawio core
-  -r, --rules FILE      dq-rules.yml
-  -f, --format LIST     sql,dbt,soda,md,html (default: all five)
-  -o, --output DIR      output folder (default: dq-checks); "-" prints one format
-  -t, --tables LIST     only these tables (* and ? allowed)
-  -d, --dialect NAME    clickhouse, postgres or greenplum
-      --check-only      SQL returns only the ok_* columns
-      --lang en|ru      language of the checklist and the report
-```
-
-Exit code: 0 success, 1 error, 2 bad arguments.
-
-## Install
-
-Download a file from [Releases](https://github.com/Siyavush3/ddl2dq/releases):
-
-| System | File |
-|---|---|
-| Windows 10/11 64-bit | `ddl2dq-*-setup-x64.exe` (installer) or `ddl2dq-*-win64.zip` (portable) |
-| Windows 7/8/10 32-bit | `ddl2dq-*-setup-x86.exe` or `ddl2dq-*-win32.zip` |
-| Debian / Ubuntu 22.04+ | `ddl2dq_*_amd64.deb` (app + command line) |
-| macOS 12+ | `ddl2dq-*-Darwin.tar.gz` (ddl2dq.app + command line) |
-| Command line only | `ddl2dq-windows-x64.exe`, `ddl2dq-linux-x64`, `ddl2dq-macos` (one file each) |
-
-Or build it. The command line tool needs only CMake 3.16+ and a C++17
-compiler. The app also needs Qt 6 (or Qt 5.15) with Widgets; without Qt only
-the command line tool is built.
-
-```
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build --config Release
-ctest --test-dir build -C Release
-```
-
 ## Limits
 
 - Only `CREATE TABLE`, `ALTER TABLE ... ADD CONSTRAINT` and `CREATE UNIQUE INDEX`
@@ -213,12 +253,53 @@ ctest --test-dir build -C Release
   variables at run time may be missing from it.
 - Thresholds are defaults. Tune them in `dq-rules.yml` for your data.
 
+## Build from source
+
+You need CMake 3.16+ and a C++17 compiler (MSVC 2019+, GCC 9+, Clang 9+, MinGW-w64 with GCC 9+).
+The app needs Qt 6 (or Qt 5.15) with the Widgets module. Without Qt only the
+command line tool is built.
+
+```
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release      # add -DCMAKE_PREFIX_PATH=<Qt dir> if needed
+cmake --build build --config Release
+ctest --test-dir build -C Release
+cmake --install build --prefix ./dist      # copies Qt next to the app on Windows and macOS
+```
+
+CMake options: `DDL2DQ_BUILD_GUI`, `DDL2DQ_BUILD_TESTS`, `DDL2DQ_STATIC_RUNTIME`,
+`DDL2DQ_DEPLOY_QT`, `DDL2DQ_WIN_RESOURCES`. All are `ON` by default.
+
+The Windows installer is made with [Inno Setup 6](https://jrsoftware.org/isinfo.php):
+
+```
+iscc /DAppVersion=0.1.0 /DArch=x64 /DSourceDir=%CD%\dist packaging\windows\ddl2dq.iss
+```
+
+### Project layout
+
+```
+src/core/          DDL parser, rules, check planner, SQL/dbt/Soda/Markdown/HTML output
+src/cli/           command line tool
+src/gui/           desktop app (Qt Widgets)
+third_party/       the dag2drawio core (DAG and SQL analysis), unchanged
+tests/             unit tests (no test framework needed)
+examples/          DDL for ClickHouse, PostgreSQL, Greenplum, Airflow DAGs, dq-rules.yml
+packaging/         Windows installer script
+tools/             SQL syntax check and ClickHouse runner used in CI
+docs/              documentation (Russian: docs/ru), screenshots
+```
+
 ## Related
 
 ddl2dq uses the analysis core of
 [dag2drawio](https://github.com/Siyavush3/dag2drawio), which draws Airflow DAGs
-and SQL lineage as draw.io diagrams. The core is copied to
-`third_party/dag2drawio` without changes.
+and SQL lineage as editable draw.io diagrams. One graph, two tools: the diagram
+for people, the checks for the database.
+
+## Contributing
+
+Bug reports with a small DDL sample are the most useful help. See
+[CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 

@@ -8,9 +8,11 @@ graph of your Airflow DAGs. It writes ready checks:
   `SQLCheckOperator`;
 - dbt `sources` with data tests;
 - SodaCL `checks.yml`;
-- a Markdown checklist for a pull request comment.
+- a Markdown checklist for a pull request comment;
+- an HTML report to read in a browser (light and dark).
 
-It is a single small program in C++17. It needs no database connection, no
+There is a desktop app (Windows installer, Linux, macOS) and a command line
+tool. Both are small programs in C++17. It needs no database connection, no
 network and no Python. It reads files only and never runs them.
 
 [Русская версия](README.ru.md)
@@ -39,12 +41,31 @@ Output in `dq-checks/`:
 | `dbt/dq_sources.yml` | dbt sources: `unique`, `not_null`, `accepted_values`, `freshness`, `dbt_utils` tests |
 | `soda/<schema>.yml` | SodaCL: `row_count`, `duplicate_count`, `missing_*`, `invalid_*`, `freshness`, `schema` |
 | `dq-checklist.md` | Checklist for the pull request, with a reason for each check |
+| `dq-report.html` | The same as a report for a browser, follows the light or dark system theme |
 
 Try it on the examples in this repository:
 
 ```
 ddl2dq examples/ddl -p examples/pipelines -r examples/dq-rules.yml
 ```
+
+## Desktop app
+
+`ddl2dq-gui` (Start menu: **ddl2dq**) does the same as the command line tool:
+
+1. Drop the folders with `CREATE TABLE` files into the window.
+2. Optional: choose the folder with your DAGs and a `dq-rules.yml`
+   (**New dq-rules.yml...** writes a commented template).
+3. Press **Generate checks** (F5).
+
+The **Report** tab shows every table with its checks and the reason for each
+one. **Tables** shows the SQL of the selected table, **Files** everything that
+was written. **Copy Markdown for the pull request** puts the checklist on the
+clipboard. The app has English and Russian, and light and dark themes
+(menu **Theme**; "As in the system" follows Windows and macOS).
+
+The Windows installer can add the command line tool to `PATH` and a
+"Data quality checks with ddl2dq" item to the folder menu in Explorer.
 
 ## What is checked
 
@@ -151,12 +172,12 @@ ddl2dq [options] DDL...
   -g, --graph FILE      dag2drawio JSON (dag2drawio PROJECT -f json -o graph.json)
   -p, --project DIR     read DAGs and SQL from DIR with the built-in dag2drawio core
   -r, --rules FILE      dq-rules.yml
-  -f, --format LIST     sql,dbt,soda,md (default: all four)
+  -f, --format LIST     sql,dbt,soda,md,html (default: all five)
   -o, --output DIR      output folder (default: dq-checks); "-" prints one format
   -t, --tables LIST     only these tables (* and ? allowed)
   -d, --dialect NAME    clickhouse, postgres or greenplum
       --check-only      SQL returns only the ok_* columns
-      --lang en|ru      language of the Markdown checklist
+      --lang en|ru      language of the checklist and the report
 ```
 
 Exit code: 0 success, 1 error, 2 bad arguments.
@@ -164,9 +185,18 @@ Exit code: 0 success, 1 error, 2 bad arguments.
 ## Install
 
 Download a file from [Releases](https://github.com/Siyavush3/ddl2dq/releases):
-a zip for Windows, `.deb` or `tar.gz` for Linux, a single binary for macOS.
 
-Or build it. It needs CMake 3.16+ and a C++17 compiler, nothing else:
+| System | File |
+|---|---|
+| Windows 10/11 64-bit | `ddl2dq-*-setup-x64.exe` (installer) or `ddl2dq-*-win64.zip` (portable) |
+| Windows 7/8/10 32-bit | `ddl2dq-*-setup-x86.exe` or `ddl2dq-*-win32.zip` |
+| Debian / Ubuntu 22.04+ | `ddl2dq_*_amd64.deb` (app + command line) |
+| macOS 12+ | `ddl2dq-*-Darwin.tar.gz` (ddl2dq.app + command line) |
+| Command line only | `ddl2dq-windows-x64.exe`, `ddl2dq-linux-x64`, `ddl2dq-macos` (one file each) |
+
+Or build it. The command line tool needs only CMake 3.16+ and a C++17
+compiler. The app also needs Qt 6 (or Qt 5.15) with Widgets; without Qt only
+the command line tool is built.
 
 ```
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release

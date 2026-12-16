@@ -17,7 +17,12 @@ First release.
   DAG schedule.
 - Checks: not_empty, schema, unique, unmerged, not_null, empty_values,
   freshness, accepted_values, row_count_diff, volume.
-- Output: SQL per table, dbt sources, SodaCL, Markdown checklist (en/ru).
+- Output: SQL per table, dbt sources, SodaCL, Markdown checklist and an HTML
+  report (en/ru; the report has light and dark themes).
+- Desktop app (Qt 6 / Qt 5.15): report, tables with their SQL, generated files,
+  light and dark themes, English and Russian.
+- Windows installer (x64 and x86) with an optional PATH entry and an Explorer
+  folder menu item; `.deb` and `tar.gz` for Linux, an app bundle for macOS.
 - Project policy in `dq-rules.yml`.
 
 [0.1.0]: https://github.com/Siyavush3/ddl2dq/releases/tag/v0.1.0

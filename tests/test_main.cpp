@@ -801,6 +801,37 @@ TEST(emit_dbt_soda_markdown) {
     CHECK_HAS(one, "Для таблицы `dm.sales` сгенерированы");
 }
 
+TEST(emit_html_report_and_russian_reasons) {
+    auto ts = ddl(kChDdl);
+    PipelineInfo g = graph();
+    Plan p = makePlan(ts, g, Rules::defaults());
+    EmitOptions ru;
+    ru.lang = "ru";
+    std::string html = emitHtml(p, ru, "sql");
+    CHECK_HAS(html, "<!DOCTYPE html>");
+    CHECK_HAS(html, "<html lang=\"ru\">");
+    CHECK_HAS(html, "@media (prefers-color-scheme: dark)");
+    CHECK_HAS(html, "<a href=\"sql/dm.orders.sql\">");
+    CHECK_HAS(html, "<a name=\"t-dm-orders\">");
+    CHECK_HAS(html, "витрина");
+    CHECK_HAS(html, "схлопывает строки по ORDER BY");
+    CHECK_NOT_HAS(html, "default value of a non-Nullable column");
+    std::string dark = emitHtml(p, ru, "", "dark", false);
+    CHECK_NOT_HAS(dark, "@media");
+    CHECK_NOT_HAS(dark, "<h1>");
+    CHECK_HAS(dark, "#0d1117");
+    // Names with markup characters are escaped.
+    CHECK_NOT_HAS(emitHtml(p, ru, ""), "<dm.");
+    // Russian checklist has no English reasons left.
+    std::string md = emitMarkdown(p, ru, "");
+    for (const char* en : {"default value", "load time", "built only", "the table has rows", "in dq-rules.yml",
+                           "not in the graph", "ORDER BY is not"}) {
+        CHECK_NOT_HAS(md, en);
+    }
+    CHECK_EQ(explain("max_lag_hours for final tables", "ru"), std::string("max_lag_hours для витрин"));
+    CHECK_EQ(explain("anything", "en"), std::string("anything"));
+}
+
 // ---------------------------------------------------------------------------
 // Whole run on the examples
 // ---------------------------------------------------------------------------
@@ -845,6 +876,7 @@ TEST(run_examples_graph_and_project_agree) {
     CHECK(fs::exists(out / "dbt" / "dq_sources.yml"));
     CHECK(fs::exists(out / "soda" / "crm.yml"));
     CHECK(fs::exists(out / "dq-checklist.md"));
+    CHECK(!fs::exists(out / "dq-report.html"));  // not asked for in c.formats
     fs::remove_all(out, ec);
 
     Options bad = a;

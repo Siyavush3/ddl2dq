@@ -8,9 +8,11 @@
   или `SQLCheckOperator`;
 - dbt `sources` с тестами;
 - SodaCL `checks.yml`;
-- чек-лист в Markdown для комментария к MR/PR.
+- чек-лист в Markdown для комментария к MR/PR;
+- HTML-отчёт для чтения в браузере (светлая и тёмная тема).
 
-Это одна небольшая программа на C++17. Ей не нужны подключение к БД, сеть и
+Есть приложение с окном (установщик для Windows, Linux, macOS) и программа
+командной строки. Обе — небольшие программы на C++17. Ей не нужны подключение к БД, сеть и
 Python. Она только читает файлы и ничего не запускает.
 
 [English version](README.md)
@@ -39,12 +41,31 @@ ddl2dq ddl/ -g graph.json -f md -o - --lang ru --tables "dm.*" > comment.md
 | `dbt/dq_sources.yml` | dbt sources: `unique`, `not_null`, `accepted_values`, `freshness`, тесты `dbt_utils` |
 | `soda/<schema>.yml` | SodaCL: `row_count`, `duplicate_count`, `missing_*`, `invalid_*`, `freshness`, `schema` |
 | `dq-checklist.md` | Чек-лист для MR, у каждой проверки указана причина |
+| `dq-report.html` | То же в виде отчёта для браузера, светлый или тёмный — как в системе |
 
 Попробовать на примерах из репозитория:
 
 ```
 ddl2dq examples/ddl -p examples/pipelines -r examples/dq-rules.yml --lang ru
 ```
+
+## Приложение
+
+`ddl2dq-gui` (в меню «Пуск»: **ddl2dq**) делает то же, что программа командной строки:
+
+1. Перетащите в окно папки с файлами `CREATE TABLE`.
+2. Необязательно: выберите папку с DAG-ами и `dq-rules.yml`
+   (**Новый dq-rules.yml...** создаёт шаблон с комментариями).
+3. Нажмите **Сгенерировать проверки** (F5).
+
+Вкладка **Отчёт** показывает все таблицы, их проверки и причину каждой.
+**Таблицы** — SQL выбранной таблицы, **Файлы** — всё, что записано.
+**Копировать Markdown для MR** кладёт чек-лист в буфер обмена. Интерфейс на
+русском и английском, светлая и тёмная тема (меню **Тема**; «Как в системе»
+следует за настройкой Windows и macOS).
+
+Установщик для Windows может добавить программу командной строки в `PATH` и
+пункт «Проверки качества в ddl2dq» в меню папок Проводника.
 
 ## Что проверяется
 
@@ -133,12 +154,12 @@ ddl2dq [параметры] DDL...
   -g, --graph FILE      JSON из dag2drawio (dag2drawio PROJECT -f json -o graph.json)
   -p, --project DIR     прочитать DAG-и и SQL из DIR встроенным ядром dag2drawio
   -r, --rules FILE      dq-rules.yml
-  -f, --format LIST     sql,dbt,soda,md (по умолчанию все четыре)
+  -f, --format LIST     sql,dbt,soda,md,html (по умолчанию все пять)
   -o, --output DIR      папка (по умолчанию dq-checks); "-" печатает один формат
   -t, --tables LIST     только эти таблицы (можно * и ?)
   -d, --dialect NAME    clickhouse, postgres или greenplum
       --check-only      SQL возвращает только колонки ok_*
-      --lang en|ru      язык чек-листа
+      --lang en|ru      язык чек-листа и отчёта
 ```
 
 Код выхода: 0 успех, 1 ошибка, 2 неверные параметры.
@@ -146,9 +167,18 @@ ddl2dq [параметры] DDL...
 ## Установка
 
 Скачайте файл из [Releases](https://github.com/Siyavush3/ddl2dq/releases):
-zip для Windows, `.deb` или `tar.gz` для Linux, один файл для macOS.
 
-Или соберите сами. Нужны CMake 3.16+ и компилятор C++17, больше ничего:
+| Система | Файл |
+|---|---|
+| Windows 10/11 64-bit | `ddl2dq-*-setup-x64.exe` (установщик) или `ddl2dq-*-win64.zip` (без установки) |
+| Windows 7/8/10 32-bit | `ddl2dq-*-setup-x86.exe` или `ddl2dq-*-win32.zip` |
+| Debian / Ubuntu 22.04+ | `ddl2dq_*_amd64.deb` (приложение + командная строка) |
+| macOS 12+ | `ddl2dq-*-Darwin.tar.gz` (ddl2dq.app + командная строка) |
+| Только командная строка | `ddl2dq-windows-x64.exe`, `ddl2dq-linux-x64`, `ddl2dq-macos` (по одному файлу) |
+
+Или соберите сами. Программе командной строки нужны только CMake 3.16+ и
+компилятор C++17. Приложению нужен ещё Qt 6 (или Qt 5.15) с Widgets; без Qt
+собирается только программа командной строки.
 
 ```
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release

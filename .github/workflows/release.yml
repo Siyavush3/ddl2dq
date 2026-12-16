@@ -15,10 +15,17 @@ jobs:
     strategy:
       matrix:
         include:
-          - { arch: x64, platform: x64, zip: win64 }
-          - { arch: x86, platform: Win32, zip: win32 }
+          # Qt 6 needs Windows 10+. The 32-bit build uses Qt 5.15 and also works on Windows 7 SP1.
+          - { arch: x64, platform: x64, zip: win64, qt: "6.8.3", qt_arch: win64_msvc2022_64 }
+          - { arch: x86, platform: Win32, zip: win32, qt: "5.15.2", qt_arch: win32_msvc2019 }
     steps:
       - uses: actions/checkout@v7
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ matrix.qt }}
+          arch: ${{ matrix.qt_arch }}
+          cache: true
       - name: Version
         id: ver
         shell: bash
@@ -29,14 +36,34 @@ jobs:
           cmake --build build --config Release --parallel
       - name: Test
         run: ctest --test-dir build -C Release --output-on-failure
+      - name: Install (with Qt libraries)
+        run: cmake --install build --config Release --prefix dist
+      - name: Check the installed app starts
+        shell: pwsh
+        run: |
+          # Only the DLLs next to the app may be used, as on a user's computer.
+          $env:PATH = "C:\Windows\System32;C:\Windows"
+          $p = Start-Process -FilePath .\dist\bin\ddl2dq-gui.exe -Wait -PassThru -NoNewWindow `
+               -ArgumentList @("--self-test", "`"$PWD\selftest-out`"", "`"$PWD\examples\ddl`"", "--project", "`"$PWD\examples\pipelines`"")
+          if ($p.ExitCode -ne 0) { Write-Error "self-test failed: $($p.ExitCode)"; exit 1 }
       - name: Portable zip
         shell: pwsh
         run: |
           $name = "ddl2dq-${{ steps.ver.outputs.version }}-${{ matrix.zip }}"
-          cmake --install build --config Release --prefix $name
           New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item -Recurse dist $name
           Compress-Archive -Path $name -DestinationPath "out\$name.zip"
-          Copy-Item build\Release\ddl2dq.exe "out\ddl2dq-windows-${{ matrix.arch }}.exe"
+          # The command line tool alone: one file, no Qt needed.
+          Copy-Item dist\bin\ddl2dq.exe "out\ddl2dq-windows-${{ matrix.arch }}.exe"
+      - name: Installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          & $iscc /Q "/DAppVersion=${{ steps.ver.outputs.version }}" "/DArch=${{ matrix.arch }}" "/DSourceDir=$PWD\dist" "/DOutputDir=$PWD\out" packaging\windows\ddl2dq.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v7
         with:
           name: windows-${{ matrix.arch }}
@@ -44,10 +71,12 @@ jobs:
 
   linux:
     name: Linux x64
-    # The oldest supported runner, so the binary works on older systems (glibc 2.35).
+    # The oldest supported runner, so the binaries work on older systems (Qt 6.2, glibc 2.35).
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v7
+      - name: Install Qt
+        run: sudo apt-get update && sudo apt-get install -y qt6-base-dev qt6-qpa-plugins libgl1-mesa-dev
       - name: Build
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
@@ -71,16 +100,25 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: "6.8.3"
+          arch: clang_64
+          cache: true
       - name: Build
         run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0
           cmake --build build --parallel
       - name: Test
         run: ctest --test-dir build --output-on-failure
       - name: Package
         run: |
-          mkdir -p out
-          cp build/ddl2dq out/ddl2dq-macos
+          cd build
+          cpack -G TGZ
+          mkdir -p ../out
+          cp ddl2dq-*.tar.gz ../out/
+          cp ddl2dq ../out/ddl2dq-macos
       - uses: actions/upload-artifact@v7
         with:
           name: macos
@@ -118,11 +156,12 @@ jobs:
 
           | System / Система | File / Файл |
           |---|---|
-          | Windows 64-bit | `ddl2dq-windows-x64.exe` (one file / один файл) or `ddl2dq-*-win64.zip` |
-          | Windows 32-bit | `ddl2dq-windows-x86.exe` or `ddl2dq-*-win32.zip` |
-          | Debian / Ubuntu 22.04+ | `ddl2dq_*_amd64.deb` |
-          | Other Linux | `ddl2dq-linux-x64` (one file) or `ddl2dq-*-Linux.tar.gz` |
-          | macOS 11+ (Intel and Apple Silicon) | `ddl2dq-macos` |
+          | Windows 10/11 64-bit | `ddl2dq-*-setup-x64.exe` (installer / установщик) or `ddl2dq-*-win64.zip` (portable) |
+          | Windows 7/8/10 32-bit | `ddl2dq-*-setup-x86.exe` or `ddl2dq-*-win32.zip` |
+          | Windows, command line only | `ddl2dq-windows-x64.exe` / `ddl2dq-windows-x86.exe` (one file / один файл) |
+          | Debian / Ubuntu 22.04+ | `ddl2dq_*_amd64.deb` (app + command line) |
+          | Other Linux | `ddl2dq-*-Linux.tar.gz` (the app needs Qt 6) or the single command line file `ddl2dq-linux-x64` |
+          | macOS 12+ (Intel and Apple Silicon) | `ddl2dq-*-Darwin.tar.gz` (ddl2dq.app + command line) or `ddl2dq-macos` |
           NOTES
           cat notes.md
       - uses: softprops/action-gh-release@v3

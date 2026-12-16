@@ -33,13 +33,13 @@ Graph (roles of tables, direct copies, DAG schedules):
 
 Policy and output:
   -r, --rules FILE         dq-rules.yml with the project policy
-  -f, --format LIST        sql,dbt,soda,md (default: all four)
+  -f, --format LIST        sql,dbt,soda,md,html (default: all five)
   -o, --output DIR         output folder (default: dq-checks); "-" prints one format
   -t, --tables LIST        only these tables (comma separated, * and ? allowed),
                            for example the tables changed in a pull request
   -d, --dialect NAME       clickhouse, postgres or greenplum, for DDL without clear marks
       --check-only         SQL returns only the ok_* columns (for SQLCheckOperator)
-      --lang en|ru         language of the Markdown checklist (default: en)
+      --lang en|ru         language of the checklist and the report (default: en)
   -q, --quiet              print only errors
   -h, --help               this help
   -v, --version            version
@@ -49,6 +49,7 @@ Output:
   dbt/dq_sources.yml       dbt sources with data tests (not_null, unique, freshness ...)
   soda/<schema>.yml        SodaCL checks
   dq-checklist.md          checklist for a pull request
+  dq-report.html           report to read in a browser (light and dark)
 
 Examples:
   ddl2dq ddl/
@@ -129,12 +130,12 @@ int main(int argc, char** argv) {
             opt.formats.clear();
             for (auto f : splitList(d2d::toLower(v))) {
                 if (f == "all") {
-                    opt.formats = {"sql", "dbt", "soda", "md"};
+                    opt.formats = {"sql", "dbt", "soda", "md", "html"};
                     break;
                 }
                 if (f == "markdown") f = "md";
                 if (f == "sodacl") f = "soda";
-                if (f != "sql" && f != "dbt" && f != "soda" && f != "md") return fail("unknown format: " + f);
+                if (f != "sql" && f != "dbt" && f != "soda" && f != "md" && f != "html") return fail("unknown format: " + f);
                 opt.formats.push_back(f);
             }
             if (opt.formats.empty()) return fail("empty format list");

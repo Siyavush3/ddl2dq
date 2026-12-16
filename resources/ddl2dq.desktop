@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=ddl2dq
+GenericName=Data quality checks
+GenericName[ru]=Проверки качества данных
+Comment=Data quality checks from DDL and the pipeline graph
+Comment[ru]=Проверки качества данных из DDL и графа пайплайнов
+Exec=ddl2dq-gui %F
+Icon=ddl2dq
+Terminal=false
+Categories=Development;Database;
+MimeType=inode/directory;

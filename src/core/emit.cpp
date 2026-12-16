@@ -489,6 +489,83 @@ std::string roleText(const Words& w, const std::string& role) {
     return w.t("not in the graph", "нет в графе");
 }
 
+std::string checkText(const Words& w, const Check& c);
+
+}  // namespace
+
+std::string roleName(const std::string& role, const std::string& lang) { return roleText(Words{lang == "ru"}, role); }
+std::string describeCheck(const Check& c, const std::string& lang) { return checkText(Words{lang == "ru"}, c); }
+
+// Reasons and notes are built in English from fixed phrases and names; Russian replaces the phrases.
+std::string explain(const std::string& text, const std::string& lang) {
+    if (lang != "ru") return text;
+    static const std::pair<const char*, const char*> phrases[] = {
+        // skipped tables
+        {"no columns in the DDL", "в DDL нет колонок"},
+        {"local table, checked through ", "локальная таблица, проверяется через "},
+        {"excluded in dq-rules.yml", "исключена в dq-rules.yml"},
+        {"skip in dq-rules.yml", "skip в dq-rules.yml"},
+        {"no checks apply", "проверки не подходят"},
+        {"temp table: no checks by the rules", "временная таблица: по правилам проверок нет"},
+        {"intermediate table: no checks by the rules", "промежуточная таблица: по правилам проверок нет"},
+        {"source table: no checks by the rules", "источник: по правилам проверок нет"},
+        {"final table: no checks by the rules", "витрина: по правилам проверок нет"},
+        {" table: no checks by the rules", ": по правилам проверок нет"},
+        // notes
+        {", but the names differ (an aggregate?); set copy_of in dq-rules.yml if it is a copy",
+         ", но имена разные (агрегат?); если это копия, задайте copy_of в dq-rules.yml"},
+        {"row_count_diff: source ", "row_count_diff: источник "},
+        {", cannot compare in one query", ", одним запросом не сравнить"},
+        {" ORDER BY is not a unique key; set key: [...] in dq-rules.yml",
+         ": ORDER BY — не уникальный ключ; задайте key: [...] в dq-rules.yml"},
+        {"no PRIMARY KEY or UNIQUE; set key: [...] in dq-rules.yml",
+         "нет PRIMARY KEY и UNIQUE; задайте key: [...] в dq-rules.yml"},
+        {"no date/time column found (set freshness_column in dq-rules.yml)",
+         "не найдена колонка даты или времени (задайте freshness_column в dq-rules.yml)"},
+        {"no date partition column (set window_column in dq-rules.yml)",
+         "нет колонки-даты в PARTITION BY (задайте window_column в dq-rules.yml)"},
+        {" is not a column of the table", " — нет такой колонки в таблице"},
+        // reasons
+        {"the table has rows", "в таблице есть строки"},
+        {"rows since today - ", "строки начиная с today - "},
+        {" columns from the DDL", " колонок из DDL"},
+        {"empty string in a key-like column", "пустая строка в колонке-ключе"},
+        {"default value of a non-Nullable column", "значение по умолчанию в не-Nullable колонке"},
+        {"key column: ", "колонка ключа: "},
+        {"key-like column", "колонка, похожая на ключ"},
+        {"window column", "колонка окна"},
+        {", nullable", ", допускает NULL"},
+        {"NOT NULL in the DDL", "NOT NULL в DDL"},
+        {"Enum type", "тип Enum"},
+        {"CHECK constraint", "ограничение CHECK"},
+        {"; the source is not in the DDL, same database assumed", "; источника нет в DDL, считаем, что он в той же БД"},
+        {"built only from ", "строится только из "},
+        {" (1 to 1 in the graph)", " (1 к 1 в графе)"},
+        {"yesterday against the average of ", "вчера против среднего за "},
+        {" days before", " дней до этого"},
+        {" merges rows by ORDER BY ", " схлопывает строки по ORDER BY "},
+        {"ORDER BY of ", "ORDER BY "},
+        {"max_lag_hours for source tables", "max_lag_hours для источников"},
+        {"max_lag_hours for final tables", "max_lag_hours для витрин"},
+        {"max_lag_hours for intermediate tables", "max_lag_hours для промежуточных таблиц"},
+        {"max_lag_hours for temp tables", "max_lag_hours для временных таблиц"},
+        {"max_lag_hours for unknown tables", "max_lag_hours для таблиц вне графа"},
+        {"default, no DAG writes the table", "по умолчанию: ни один DAG не пишет таблицу"},
+        {"default, the DAG has no schedule", "по умолчанию: у DAG нет расписания"},
+        {"load time column", "колонка времени загрузки"},
+        {"PARTITION BY column", "колонка PARTITION BY"},
+        {"date column", "колонка даты"},
+        {"schedule ", "расписание "},
+        {" of DAG ", " DAG "},
+        {" in dq-rules.yml", " в dq-rules.yml"},
+    };
+    std::string out = text;
+    for (const auto& p : phrases) out = replaceAll(out, p.first, p.second);
+    return out;
+}
+
+namespace {
+
 std::string checkText(const Words& w, const Check& c) {
     const std::string col = c.columns.empty() ? std::string() : code(c.columns[0]);
     if (c.kind == "not_empty") return w.t("the table has rows", "в таблице есть строки");
@@ -501,8 +578,8 @@ std::string checkText(const Words& w, const Check& c) {
         return std::string(w.t("no duplicates of ", "нет дублей по ")) + join(ex, ", ");
     }
     if (c.kind == "unmerged")
-        return std::string(w.t("rows not merged yet ≤ ", "несмёрдженных строк ≤ ")) + pct(c.threshold) +
-               w.t(" (count with FINAL vs without)", " (count с FINAL против без FINAL)");
+        return std::string(w.t("rows not merged yet ≤ ", "ещё не схлопнутых строк ≤ ")) + pct(c.threshold) +
+               w.t(" (count with FINAL vs without)", " (count с FINAL против count без него)");
     if (c.kind == "not_null") {
         if (c.strict) return col + w.t(" has no NULL", " без NULL");
         return std::string(w.t("NULL in ", "NULL в ")) + col + " ≤ " + pct(c.threshold);
@@ -575,16 +652,17 @@ std::string emitMarkdown(const Plan& plan, const EmitOptions& opt, const std::st
         for (const auto& c : tp.checks) {
             out << "- [ ] " << checkText(w, c);
             if (c.enforced) out << w.t(" — enforced by the database", " — гарантирует сама БД");
-            if (!c.why.empty() && c.why != checkText(w, c)) out << " <sub>" << c.why << "</sub>";
+            std::string why = explain(c.why, opt.lang);
+            if (!why.empty() && checkText(w, c).find(why) == std::string::npos) out << " <sub>" << why << "</sub>";
             out << "\n";
         }
-        for (const auto& n : tp.notes) out << "- " << w.t("Not checked: ", "Не проверяется: ") << n << "\n";
+        for (const auto& n : tp.notes) out << "- " << w.t("Not checked: ", "Не проверяется: ") << explain(n, opt.lang) << "\n";
         out << "\n";
     }
     if (!plan.skipped.empty()) {
         out << "<details><summary>" << w.t("Skipped tables", "Пропущенные таблицы") << " (" << plan.skipped.size()
             << ")</summary>\n\n";
-        for (const auto& s : plan.skipped) out << "- " << code(s.name) << ": " << s.reason << "\n";
+        for (const auto& s : plan.skipped) out << "- " << code(s.name) << ": " << explain(s.reason, opt.lang) << "\n";
         out << "\n</details>\n\n";
     }
     out << "<sub>" << w.t("Generated by ", "Сгенерировано ") << "ddl2dq" << (opt.version.empty() ? "" : " " + opt.version)

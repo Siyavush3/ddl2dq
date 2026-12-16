@@ -118,18 +118,22 @@ bool loadGraph(const Options& opt, PipelineInfo& info, RunResult& res, std::stri
     return true;
 }
 
-bool run(const Options& opt, RunResult& res, std::string& error, const LogFn& log, std::string* stdoutText) {
+namespace {
+
+bool checkFormats(const Options& opt, std::string& error) {
     for (const auto& f : opt.formats) {
-        if (f != "sql" && f != "dbt" && f != "soda" && f != "md") {
-            error = "unknown format '" + f + "' (use sql, dbt, soda, md)";
+        if (f != "sql" && f != "dbt" && f != "soda" && f != "md" && f != "html") {
+            error = "unknown format '" + f + "' (use sql, dbt, soda, md, html)";
             return false;
         }
     }
-    const bool toStdout = opt.output == "-";
-    if (toStdout && opt.formats.size() != 1) {
-        error = "with -o - choose one format: -f sql, -f dbt, -f soda or -f md";
-        return false;
-    }
+    return true;
+}
+
+}  // namespace
+
+bool generate(const Options& opt, Generated& out, RunResult& res, std::string& error, const LogFn& log) {
+    if (!checkFormats(opt, error)) return false;
     Rules rules = Rules::defaults();
     if (!opt.rules.empty()) {
         std::string text;
@@ -139,17 +143,15 @@ bool run(const Options& opt, RunResult& res, std::string& error, const LogFn& lo
         }
         if (!loadRules(text, rules, error, res.warnings)) return false;
     }
-    std::vector<Table> tables;
-    if (!loadDdl(opt, tables, res, error)) return false;
-    PipelineInfo info;
-    if (!loadGraph(opt, info, res, error, log)) return false;
+    if (!loadDdl(opt, out.tables, res, error)) return false;
+    if (!loadGraph(opt, out.graph, res, error, log)) return false;
 
     PlanOptions po;
     po.only = opt.only;
-    Plan plan = makePlan(tables, info, rules, po);
-    res.tables = static_cast<int>(plan.tables.size());
-    res.skipped = static_cast<int>(plan.skipped.size());
-    for (const auto& tp : plan.tables) {
+    out.plan = makePlan(out.tables, out.graph, rules, po);
+    res.tables = static_cast<int>(out.plan.tables.size());
+    res.skipped = static_cast<int>(out.plan.skipped.size());
+    for (const auto& tp : out.plan.tables) {
         for (const auto& c : tp.checks) {
             ++res.checks;
             res.sqlChecks += !c.enforced;
@@ -161,53 +163,57 @@ bool run(const Options& opt, RunResult& res, std::string& error, const LogFn& lo
     eo.lang = opt.lang;
     eo.version = kVersion;
     auto has = [&](const char* f) { return std::find(opt.formats.begin(), opt.formats.end(), f) != opt.formats.end(); };
-
-    if (toStdout) {
-        std::string out;
-        if (has("sql")) {
-            for (const auto& tp : plan.tables) {
-                std::string sql = emitSql(tp, eo);
-                if (sql.empty()) continue;
-                if (!out.empty()) out += "\n";
-                out += sql;
-            }
-        } else if (has("dbt")) {
-            out = emitDbt(plan, eo);
-        } else if (has("soda")) {
-            for (const auto& kv : emitSoda(plan, eo)) out += (out.empty() ? "" : "\n") + kv.second;
-        } else {
-            out = emitMarkdown(plan, eo, "");
+    if (has("sql")) {
+        for (const auto& tp : out.plan.tables) {
+            std::string sql = emitSql(tp, eo);
+            if (!sql.empty()) out.files.push_back({"sql/" + sqlFileName(tp), "sql", tp.name(), sql});
         }
-        if (stdoutText) *stdoutText = out;
-        return true;
     }
+    if (has("dbt") && !out.plan.tables.empty()) out.files.push_back({"dbt/dq_sources.yml", "dbt", "", emitDbt(out.plan, eo)});
+    if (has("soda")) {
+        for (const auto& kv : emitSoda(out.plan, eo)) out.files.push_back({"soda/" + kv.first, "soda", "", kv.second});
+    }
+    if (has("md")) out.files.push_back({"dq-checklist.md", "md", "", emitMarkdown(out.plan, eo, has("sql") ? "sql" : "")});
+    if (has("html")) out.files.push_back({"dq-report.html", "html", "", emitHtml(out.plan, eo, has("sql") ? "sql" : "")});
+    return true;
+}
 
-    fs::path root = d2d::pathFromUtf8(opt.output);
-    auto write = [&](const fs::path& rel, const std::string& text) {
-        fs::path p = root / rel;
+bool writeFiles(const Generated& gen, const std::string& folder, RunResult& res, std::string& error) {
+    fs::path root = d2d::pathFromUtf8(folder);
+    for (const auto& f : gen.files) {
+        fs::path p = root / d2d::pathFromUtf8(f.path);
         std::error_code ec;
         fs::create_directories(p.parent_path(), ec);
-        if (!d2d::writeTextFile(p, text)) {
+        if (!d2d::writeTextFile(p, f.text)) {
             error = "cannot write " + d2d::displayPath(p);
             return false;
         }
         res.written.push_back(d2d::displayPath(p));
-        return true;
-    };
-    if (has("sql")) {
-        for (const auto& tp : plan.tables) {
-            std::string sql = emitSql(tp, eo);
-            if (sql.empty()) continue;
-            if (!write(fs::path("sql") / d2d::pathFromUtf8(sqlFileName(tp)), sql)) return false;
-        }
     }
-    if (has("dbt") && !plan.tables.empty() && !write(fs::path("dbt") / "dq_sources.yml", emitDbt(plan, eo))) return false;
-    if (has("soda")) {
-        for (const auto& kv : emitSoda(plan, eo)) {
-            if (!write(fs::path("soda") / d2d::pathFromUtf8(kv.first), kv.second)) return false;
-        }
+    return true;
+}
+
+bool run(const Options& opt, RunResult& res, std::string& error, const LogFn& log, std::string* stdoutText) {
+    if (!checkFormats(opt, error)) return false;
+    const bool toStdout = opt.output == "-";
+    if (toStdout && opt.formats.size() != 1) {
+        error = "with -o - choose one format: -f sql, -f dbt, -f soda, -f md or -f html";
+        return false;
     }
-    if (has("md") && !write("dq-checklist.md", emitMarkdown(plan, eo, has("sql") ? "sql" : ""))) return false;
+    Generated gen;
+    if (!generate(opt, gen, res, error, log)) return false;
+    if (!toStdout) return writeFiles(gen, opt.output, res, error);
+    std::string out;
+    if (opt.formats[0] == "md" || opt.formats[0] == "html") {
+        // A checklist printed alone has no SQL files to link to.
+        EmitOptions eo;
+        eo.lang = opt.lang;
+        eo.version = kVersion;
+        out = opt.formats[0] == "md" ? emitMarkdown(gen.plan, eo, "") : emitHtml(gen.plan, eo, "");
+    } else {
+        for (const auto& f : gen.files) out += (out.empty() ? "" : "\n") + f.text;
+    }
+    if (stdoutText) *stdoutText = out;
     return true;
 }
 

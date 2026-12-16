@@ -14,7 +14,9 @@ The best report has:
 
 ## Build and test
 
-It needs CMake 3.16+ and a C++17 compiler.
+It needs CMake 3.16+ and a C++17 compiler. The desktop app also needs Qt 6
+(or Qt 5.15) with Widgets; pass `-DCMAKE_PREFIX_PATH=<Qt dir>` if CMake cannot
+find it, or `-DDDL2DQ_BUILD_GUI=OFF` to build only the command line tool.
 
 ```
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -24,7 +26,10 @@ ctest --test-dir build -C Release --output-on-failure
 
 ## Rules for code
 
-- C++17 and the standard library only. Do not add dependencies.
+- The core (`src/core`) and the command line tool use C++17 and the standard
+  library only. Qt is used only in `src/gui`. Do not add other dependencies.
+- New interface text goes through `L("...")`. Add the Russian translation to
+  `src/gui/i18n.cpp`.
 - Never execute user code and never connect to a database. The analysis must
   stay static.
 - Generated SQL must stay valid for the dialect. Quote names with
@@ -43,10 +48,15 @@ ctest --test-dir build -C Release --output-on-failure
 | `src/core/pipeline.cpp` | Graph: roles, sources, DAG schedules |
 | `src/core/rules.cpp` | `dq-rules.yml` and defaults |
 | `src/core/checks.cpp` | Which checks each table gets, and why |
-| `src/core/emit.cpp` | SQL, dbt, SodaCL and Markdown output |
+| `src/core/emit.cpp` | SQL, dbt, SodaCL and Markdown output, Russian reasons |
+| `src/core/report.cpp` | HTML report (also shown in the app) |
 | `src/core/data.cpp` | JSON and YAML readers |
 | `src/core/app.cpp` | File scanning and the whole run |
 | `src/cli/main.cpp` | Command line tool |
+| `src/gui/mainwindow.cpp` | App window, settings, background run, self-test |
+| `src/gui/theme.cpp` | Light and dark themes |
+| `src/gui/i18n.cpp` | Russian translation of the interface |
+| `packaging/windows/ddl2dq.iss` | Inno Setup installer |
 | `third_party/dag2drawio` | DAG and SQL analysis (dag2drawio core) |
 
 ## Releases

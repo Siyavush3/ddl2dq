@@ -1,0 +1,112 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux GCC, os: ubuntu-latest, cmake_args: "" }
+          - { name: Linux Clang, os: ubuntu-latest, cmake_args: "-DCMAKE_CXX_COMPILER=clang++" }
+          - { name: Windows MSVC x64, os: windows-latest, cmake_args: "-A x64" }
+          - { name: Windows MSVC x86, os: windows-latest, cmake_args: "-A Win32" }
+          - { name: macOS, os: macos-latest, cmake_args: "-DCMAKE_OSX_DEPLOYMENT_TARGET=11.0" }
+    steps:
+      - uses: actions/checkout@v7
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release ${{ matrix.cmake_args }}
+      - name: Build
+        run: cmake --build build --config Release --parallel
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure
+
+  sql-syntax:
+    name: Generated SQL parses
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Build
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DDDL2DQ_BUILD_TESTS=OFF
+          cmake --build build --parallel
+      - name: Generate and parse with sqlglot
+        run: |
+          pip install sqlglot
+          ./build/ddl2dq examples/ddl -p examples/pipelines -r examples/dq-rules.yml -o out1 -f sql
+          ./build/ddl2dq examples/ddl -o out2 -f sql --check-only
+          python tools/check_sql.py out1/sql out2/sql
+
+  postgres:
+    name: Generated SQL runs on PostgreSQL
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: ci
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      PGHOST: localhost
+      PGUSER: postgres
+      PGPASSWORD: ci
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DDDL2DQ_BUILD_TESTS=OFF
+          cmake --build build --parallel
+      - name: Run the checks
+        run: |
+          psql -v ON_ERROR_STOP=1 -c "CREATE SCHEMA crm" -f examples/ddl/postgres.sql
+          psql -v ON_ERROR_STOP=1 -c "INSERT INTO crm.customers VALUES (1, 'a@x.io', NULL, 'b2c', 'R1', now(), now())"
+          # The Greenplum table without the Greenplum storage options: the checks are plain PostgreSQL SQL.
+          psql -v ON_ERROR_STOP=1 -c "CREATE SCHEMA mart" -c "CREATE TABLE mart.customer_ltv (customer_id bigint NOT NULL,
+            segment text, orders_cnt integer, ltv numeric(18, 2), calc_date date NOT NULL, updated_at timestamp)"
+          ./build/ddl2dq examples/ddl -p examples/pipelines -r examples/dq-rules.yml -o out -f sql
+          ./build/ddl2dq examples/ddl -o out2 -f sql --check-only
+          for f in out/sql/crm.*.sql out/sql/mart.*.sql out2/sql/crm.*.sql out2/sql/mart.*.sql; do
+            echo "== $f"
+            psql -v ON_ERROR_STOP=1 -f "$f"
+          done
+
+  clickhouse:
+    name: Generated SQL runs on ClickHouse
+    runs-on: ubuntu-latest
+    services:
+      clickhouse:
+        image: clickhouse/clickhouse-server:24.8
+        env:
+          CLICKHOUSE_SKIP_USER_SETUP: "1"
+        ports: ["8123:8123"]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DDDL2DQ_BUILD_TESTS=OFF
+          cmake --build build --parallel
+      - name: Run the checks
+        run: |
+          for i in $(seq 30); do curl -sf http://localhost:8123/ping && break; sleep 2; done
+          python3 tools/run_clickhouse.py http://localhost:8123 examples/ddl/clickhouse.sql
+          ./build/ddl2dq examples/ddl -p examples/pipelines -r examples/dq-rules.yml -o out -f sql
+          ./build/ddl2dq examples/ddl -o out2 -f sql
+          for f in out/sql/*.sql out2/sql/*.sql; do
+            head -1 "$f" | grep -q "(clickhouse)" || continue
+            echo "== $f"
+            python3 tools/run_clickhouse.py http://localhost:8123 "$f"
+          done

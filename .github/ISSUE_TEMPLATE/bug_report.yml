@@ -1,0 +1,42 @@
+name: Bug report
+description: A check is wrong or missing, or the tool fails
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you! A small DDL sample is the most useful part of a report.
+        Please remove secrets and internal names first.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `ddl2dq --version`
+      placeholder: ddl2dq 0.1.0
+    validations:
+      required: true
+  - type: dropdown
+    id: dialect
+    attributes:
+      label: Database
+      options: [ClickHouse, PostgreSQL, Greenplum]
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command
+      render: shell
+  - type: textarea
+    id: sample
+    attributes:
+      label: DDL sample (and dq-rules.yml, if it matters)
+      render: sql
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What ddl2dq generated, and what you expected
+    validations:
+      required: true

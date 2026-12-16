@@ -1,0 +1,30 @@
+# Build output
+build*/
+out/
+dist/
+cmake-build-*/
+CMakeUserPresets.json
+Testing/
+*.obj
+*.o
+*.res
+*.pdb
+*.ilk
+*.exe
+*.zip
+*.tar.gz
+*.deb
+
+# IDE
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+
+# Output of local runs
+dq-checks/
+
+# Python
+__pycache__/
+*.pyc

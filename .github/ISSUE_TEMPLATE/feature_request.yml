@@ -1,0 +1,16 @@
+name: Feature request
+description: A check, DDL syntax, output format or rule that is missing
+labels: [enhancement]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What do you need?
+      description: For example a check type, a table engine or a dbt/Soda feature.
+    validations:
+      required: true
+  - type: textarea
+    id: sample
+    attributes:
+      label: DDL or example
+      render: sql

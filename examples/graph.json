@@ -1,0 +1,86 @@
+{
+  "pages": [
+    {
+      "name": "Data flow",
+      "nodes": [
+        {"id": "dag:customer_ltv", "label": "customer_ltv", "kind": "pipeline", "variant": "", "parent": "", "subtitle": "schedule: 0 */6 * * * · 2 tasks", "files": ["pipelines/dags/customer_ltv.py:7"]},
+        {"id": "dag:daily_sales", "label": "daily_sales", "kind": "pipeline", "variant": "", "parent": "", "subtitle": "schedule: @daily · 1 task", "files": ["pipelines/dags/daily_sales.py:7"]},
+        {"id": "dag:load_orders", "label": "load_orders", "kind": "pipeline", "variant": "", "parent": "", "subtitle": "schedule: 0 3 * * * · 2 tasks", "files": ["pipelines/dags/load_orders.py:7"]},
+        {"id": "tbl:crm.customers", "label": "customers", "kind": "table", "variant": "source", "parent": "schema:crm", "subtitle": "", "files": []},
+        {"id": "tbl:mart.customer_ltv", "label": "customer_ltv", "kind": "table", "variant": "final", "parent": "schema:mart", "subtitle": "", "files": []},
+        {"id": "tbl:stg.orders", "label": "orders", "kind": "table", "variant": "intermediate", "parent": "schema:stg", "subtitle": "", "files": []},
+        {"id": "tbl:dm.daily_sales", "label": "daily_sales", "kind": "table", "variant": "final", "parent": "schema:dm", "subtitle": "", "files": []},
+        {"id": "tbl:raw.orders", "label": "orders", "kind": "table", "variant": "source", "parent": "schema:raw", "subtitle": "", "files": []},
+        {"id": "tbl:dm.orders", "label": "orders", "kind": "table", "variant": "final", "parent": "schema:dm", "subtitle": "", "files": []},
+        {"id": "schema:crm", "label": "crm", "kind": "schema", "variant": "", "parent": "", "subtitle": "schema", "files": []},
+        {"id": "schema:mart", "label": "mart", "kind": "schema", "variant": "", "parent": "", "subtitle": "schema", "files": []},
+        {"id": "schema:stg", "label": "stg", "kind": "schema", "variant": "", "parent": "", "subtitle": "schema", "files": []},
+        {"id": "schema:dm", "label": "dm", "kind": "schema", "variant": "", "parent": "", "subtitle": "schema", "files": []},
+        {"id": "schema:raw", "label": "raw", "kind": "schema", "variant": "", "parent": "", "subtitle": "schema", "files": []}
+      ],
+      "edges": [
+        {"from": "tbl:crm.customers", "to": "dag:customer_ltv", "kind": "task_read", "label": ""},
+        {"from": "dag:customer_ltv", "to": "tbl:mart.customer_ltv", "kind": "task_write", "label": ""},
+        {"from": "tbl:stg.orders", "to": "dag:daily_sales", "kind": "task_read", "label": ""},
+        {"from": "dag:daily_sales", "to": "tbl:dm.daily_sales", "kind": "task_write", "label": ""},
+        {"from": "tbl:raw.orders", "to": "dag:load_orders", "kind": "task_read", "label": ""},
+        {"from": "dag:load_orders", "to": "tbl:stg.orders", "kind": "task_write", "label": ""},
+        {"from": "dag:load_orders", "to": "tbl:dm.orders", "kind": "task_write", "label": ""}
+      ]
+    },
+    {
+      "name": "DAGs",
+      "nodes": [
+        {"id": "dag:customer_ltv", "label": "customer_ltv", "kind": "dag", "variant": "", "parent": "", "subtitle": "schedule: 0 */6 * * *", "files": ["pipelines/dags/customer_ltv.py:7"]},
+        {"id": "dag:customer_ltv/t:fill_tmp", "label": "fill_tmp", "kind": "task", "variant": "sql", "parent": "dag:customer_ltv", "subtitle": "PostgresOperator", "files": ["pipelines/dags/customer_ltv.py:14"]},
+        {"id": "dag:customer_ltv/t:swap", "label": "swap", "kind": "task", "variant": "sql", "parent": "dag:customer_ltv", "subtitle": "PostgresOperator", "files": ["pipelines/dags/customer_ltv.py:24"]},
+        {"id": "dag:daily_sales", "label": "daily_sales", "kind": "dag", "variant": "", "parent": "", "subtitle": "schedule: @daily", "files": ["pipelines/dags/daily_sales.py:7"]},
+        {"id": "dag:daily_sales/t:build_daily_sales", "label": "build_daily_sales", "kind": "task", "variant": "sql", "parent": "dag:daily_sales", "subtitle": "SQLExecuteQueryOperator", "files": ["pipelines/dags/daily_sales.py:13"]},
+        {"id": "dag:load_orders", "label": "load_orders", "kind": "dag", "variant": "", "parent": "", "subtitle": "schedule: 0 3 * * *", "files": ["pipelines/dags/load_orders.py:7"]},
+        {"id": "dag:load_orders/t:dedup_orders", "label": "dedup_orders", "kind": "task", "variant": "sql", "parent": "dag:load_orders", "subtitle": "SQLExecuteQueryOperator", "files": ["pipelines/dags/load_orders.py:15"]},
+        {"id": "dag:load_orders/t:publish_orders", "label": "publish_orders", "kind": "task", "variant": "sql", "parent": "dag:load_orders", "subtitle": "SQLExecuteQueryOperator", "files": ["pipelines/dags/load_orders.py:25"]},
+        {"id": "tbl:crm.customers", "label": "crm.customers", "kind": "table", "variant": "source", "parent": "", "subtitle": "", "files": []},
+        {"id": "tbl:mart.customer_ltv", "label": "mart.customer_ltv", "kind": "table", "variant": "final", "parent": "", "subtitle": "", "files": []},
+        {"id": "tbl:stg.orders", "label": "stg.orders", "kind": "table", "variant": "intermediate", "parent": "", "subtitle": "", "files": []},
+        {"id": "tbl:dm.daily_sales", "label": "dm.daily_sales", "kind": "table", "variant": "final", "parent": "", "subtitle": "", "files": []},
+        {"id": "tbl:raw.orders", "label": "raw.orders", "kind": "table", "variant": "source", "parent": "", "subtitle": "", "files": []},
+        {"id": "tbl:dm.orders", "label": "dm.orders", "kind": "table", "variant": "final", "parent": "", "subtitle": "", "files": []}
+      ],
+      "edges": [
+        {"from": "dag:customer_ltv/t:fill_tmp", "to": "dag:customer_ltv/t:swap", "kind": "dependency", "label": ""},
+        {"from": "dag:load_orders/t:dedup_orders", "to": "dag:load_orders/t:publish_orders", "kind": "dependency", "label": ""},
+        {"from": "tbl:crm.customers", "to": "dag:customer_ltv/t:fill_tmp", "kind": "task_read", "label": "INSERT"},
+        {"from": "dag:customer_ltv/t:fill_tmp", "to": "tbl:mart.customer_ltv", "kind": "task_write", "label": "INSERT"},
+        {"from": "dag:customer_ltv/t:swap", "to": "tbl:mart.customer_ltv", "kind": "task_write", "label": "INSERT"},
+        {"from": "tbl:stg.orders", "to": "dag:daily_sales/t:build_daily_sales", "kind": "task_read", "label": "INSERT"},
+        {"from": "dag:daily_sales/t:build_daily_sales", "to": "tbl:dm.daily_sales", "kind": "task_write", "label": "INSERT"},
+        {"from": "tbl:raw.orders", "to": "dag:load_orders/t:dedup_orders", "kind": "task_read", "label": "INSERT"},
+        {"from": "dag:load_orders/t:dedup_orders", "to": "tbl:stg.orders", "kind": "task_write", "label": "INSERT"},
+        {"from": "tbl:stg.orders", "to": "dag:load_orders/t:publish_orders", "kind": "task_read", "label": "INSERT"},
+        {"from": "dag:load_orders/t:publish_orders", "to": "tbl:dm.orders", "kind": "task_write", "label": "INSERT"}
+      ]
+    },
+    {
+      "name": "SQL lineage",
+      "nodes": [
+        {"id": "tbl:stg.orders", "label": "orders", "kind": "table", "variant": "intermediate", "parent": "schema:stg", "subtitle": "", "files": ["pipelines/dags/load_orders.py:15:2"]},
+        {"id": "tbl:dm.daily_sales", "label": "daily_sales", "kind": "table", "variant": "final", "parent": "schema:dm", "subtitle": "", "files": ["pipelines/dags/sql/daily_sales.sql:1"]},
+        {"id": "tbl:crm.customers", "label": "customers", "kind": "table", "variant": "source", "parent": "schema:crm", "subtitle": "", "files": []},
+        {"id": "tbl:mart.customer_ltv", "label": "customer_ltv", "kind": "table", "variant": "final", "parent": "schema:mart", "subtitle": "", "files": ["pipelines/dags/customer_ltv.py:14:3", "pipelines/dags/customer_ltv.py:24:1"]},
+        {"id": "tbl:raw.orders", "label": "orders", "kind": "table", "variant": "source", "parent": "schema:raw", "subtitle": "", "files": []},
+        {"id": "tbl:dm.orders", "label": "orders", "kind": "table", "variant": "final", "parent": "schema:dm", "subtitle": "", "files": ["pipelines/dags/load_orders.py:25:2"]},
+        {"id": "schema:stg", "label": "stg", "kind": "schema", "variant": "", "parent": "", "subtitle": "schema", "files": []},
+        {"id": "schema:dm", "label": "dm", "kind": "schema", "variant": "", "parent": "", "subtitle": "schema", "files": []},
+        {"id": "schema:crm", "label": "crm", "kind": "schema", "variant": "", "parent": "", "subtitle": "schema", "files": []},
+        {"id": "schema:mart", "label": "mart", "kind": "schema", "variant": "", "parent": "", "subtitle": "schema", "files": []},
+        {"id": "schema:raw", "label": "raw", "kind": "schema", "variant": "", "parent": "", "subtitle": "schema", "files": []}
+      ],
+      "edges": [
+        {"from": "tbl:stg.orders", "to": "tbl:dm.daily_sales", "kind": "lineage", "label": "INSERT"},
+        {"from": "tbl:crm.customers", "to": "tbl:mart.customer_ltv", "kind": "lineage", "label": "INSERT · customer_ltv.fill_tmp"},
+        {"from": "tbl:raw.orders", "to": "tbl:stg.orders", "kind": "lineage", "label": "INSERT · load_orders.dedup_orders"},
+        {"from": "tbl:stg.orders", "to": "tbl:dm.orders", "kind": "lineage", "label": "INSERT · load_orders.publish_orders"}
+      ]
+    }
+  ]
+}

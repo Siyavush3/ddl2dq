@@ -1,0 +1,133 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows ${{ matrix.arch }}
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        include:
+          - { arch: x64, platform: x64, zip: win64 }
+          - { arch: x86, platform: Win32, zip: win32 }
+    steps:
+      - uses: actions/checkout@v7
+      - name: Version
+        id: ver
+        shell: bash
+        run: echo "version=$(sed -n 's/^ *VERSION \([0-9.]*\)$/\1/p' CMakeLists.txt | head -1)" >> "$GITHUB_OUTPUT"
+      - name: Build
+        run: |
+          cmake -S . -B build -A ${{ matrix.platform }}
+          cmake --build build --config Release --parallel
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure
+      - name: Portable zip
+        shell: pwsh
+        run: |
+          $name = "ddl2dq-${{ steps.ver.outputs.version }}-${{ matrix.zip }}"
+          cmake --install build --config Release --prefix $name
+          New-Item -ItemType Directory -Force out | Out-Null
+          Compress-Archive -Path $name -DestinationPath "out\$name.zip"
+          Copy-Item build\Release\ddl2dq.exe "out\ddl2dq-windows-${{ matrix.arch }}.exe"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-${{ matrix.arch }}
+          path: out/*
+
+  linux:
+    name: Linux x64
+    # The oldest supported runner, so the binary works on older systems (glibc 2.35).
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
+          cmake --build build --parallel
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+      - name: Packages
+        run: |
+          cd build
+          cpack -G "TGZ;DEB"
+          mkdir -p ../out
+          cp ddl2dq-*.tar.gz ddl2dq_*.deb ../out/
+          strip -o ../out/ddl2dq-linux-x64 ddl2dq
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-x64
+          path: out/*
+
+  macos:
+    name: macOS universal
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
+          cmake --build build --parallel
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+      - name: Package
+        run: |
+          mkdir -p out
+          cp build/ddl2dq out/ddl2dq-macos
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos
+          path: out/*
+
+  publish:
+    name: Publish release
+    needs: [windows, linux, macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: assets
+          merge-multiple: true
+      - name: Checksums and notes
+        run: |
+          cd assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          cd ..
+          version="${GITHUB_REF_NAME#v}"
+          awk -v v="$version" '
+            $0 ~ "^## \\[" v "\\]" { on = 1; next }
+            on && /^## \[/ { exit }
+            on && /^\[/ { next }
+            on { print }
+          ' CHANGELOG.md > notes.md
+          cat >> notes.md <<'NOTES'
+
+          ### Which file to download / Какой файл скачать
+
+          | System / Система | File / Файл |
+          |---|---|
+          | Windows 64-bit | `ddl2dq-windows-x64.exe` (one file / один файл) or `ddl2dq-*-win64.zip` |
+          | Windows 32-bit | `ddl2dq-windows-x86.exe` or `ddl2dq-*-win32.zip` |
+          | Debian / Ubuntu 22.04+ | `ddl2dq_*_amd64.deb` |
+          | Other Linux | `ddl2dq-linux-x64` (one file) or `ddl2dq-*-Linux.tar.gz` |
+          | macOS 11+ (Intel and Apple Silicon) | `ddl2dq-macos` |
+          NOTES
+          cat notes.md
+      - uses: softprops/action-gh-release@v3
+        with:
+          name: ddl2dq ${{ github.ref_name }}
+          body_path: notes.md
+          files: assets/*
+          fail_on_unmatched_files: true

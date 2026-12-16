@@ -1,0 +1,867 @@
+// SPDX-License-Identifier: MIT
+// Unit tests without a framework: run the binary, a non-zero exit code means failure.
+#include <algorithm>
+#include <cmath>
+#include <filesystem>
+#include <functional>
+#include <iostream>
+#include <string>
+#include <vector>
+
+#include "app.hpp"
+#include "checks.hpp"
+#include "data.hpp"
+#include "ddl.hpp"
+#include "emit.hpp"
+#include "pipeline.hpp"
+#include "rules.hpp"
+#include "util.hpp"
+
+using namespace dq;
+
+namespace dq {
+std::ostream& operator<<(std::ostream& os, Dialect d) { return os << dialectName(d); }
+}  // namespace dq
+
+namespace {
+
+int gFailures = 0;
+int gChecks = 0;
+std::string gTest;
+
+#define CHECK(cond)                                                                                   \
+    do {                                                                                              \
+        ++gChecks;                                                                                    \
+        if (!(cond)) {                                                                                \
+            ++gFailures;                                                                              \
+            std::cerr << "FAIL [" << gTest << "] " << __FILE__ << ":" << __LINE__ << ": " #cond "\n"; \
+        }                                                                                             \
+    } while (0)
+
+#define CHECK_EQ(a, b)                                                                                     \
+    do {                                                                                                   \
+        ++gChecks;                                                                                         \
+        auto va_ = (a);                                                                                    \
+        auto vb_ = (b);                                                                                    \
+        if (!(va_ == vb_)) {                                                                               \
+            ++gFailures;                                                                                   \
+            std::cerr << "FAIL [" << gTest << "] " << __FILE__ << ":" << __LINE__ << ": " #a " == " #b     \
+                      << "\n    got: " << va_ << "\n    expected: " << vb_ << "\n";                        \
+        }                                                                                                  \
+    } while (0)
+
+#define CHECK_HAS(text, part)                                                                                 \
+    do {                                                                                                      \
+        ++gChecks;                                                                                            \
+        std::string t_ = (text);                                                                              \
+        std::string p_ = (part);                                                                              \
+        if (t_.find(p_) == std::string::npos) {                                                               \
+            ++gFailures;                                                                                      \
+            std::cerr << "FAIL [" << gTest << "] " << __FILE__ << ":" << __LINE__ << ": missing \"" << p_ << "\"" \
+                      << "\n--- in:\n" << t_ << "\n---\n";                                                     \
+        }                                                                                                     \
+    } while (0)
+
+#define CHECK_NOT_HAS(text, part)                                                                           \
+    do {                                                                                                    \
+        ++gChecks;                                                                                          \
+        std::string t_ = (text);                                                                            \
+        std::string p_ = (part);                                                                            \
+        if (t_.find(p_) != std::string::npos) {                                                             \
+            ++gFailures;                                                                                    \
+            std::cerr << "FAIL [" << gTest << "] " << __FILE__ << ":" << __LINE__ << ": unexpected \"" << p_ \
+                      << "\"\n";                                                                            \
+        }                                                                                                   \
+    } while (0)
+
+struct TestCase {
+    const char* name;
+    std::function<void()> fn;
+};
+
+std::vector<TestCase>& registry() {
+    static std::vector<TestCase> r;
+    return r;
+}
+
+struct Register {
+    Register(const char* name, std::function<void()> fn) { registry().push_back({name, std::move(fn)}); }
+};
+
+#define TEST(name)                                     \
+    void test_##name();                                \
+    Register reg_##name(#name, test_##name);           \
+    void test_##name()
+
+std::string joined(const std::vector<std::string>& v) { return d2d::join(v, ","); }
+
+std::vector<Table> ddl(const std::string& text, Dialect hint = Dialect::Unknown) {
+    DdlResult r = parseDdl(text, "test.sql", hint);
+    resolveTables(r.tables, r.warnings);
+    return r.tables;
+}
+
+const Table* find(const std::vector<Table>& ts, const std::string& key) {
+    for (const auto& t : ts) {
+        if (t.key() == key) return &t;
+    }
+    return nullptr;
+}
+
+const TablePlan* findPlan(const Plan& p, const std::string& key) {
+    for (const auto& tp : p.tables) {
+        if (tp.table->key() == key) return &tp;
+    }
+    return nullptr;
+}
+
+std::vector<std::string> kinds(const TablePlan& tp, bool enforced = true) {
+    std::vector<std::string> r;
+    for (const auto& c : tp.checks) {
+        if (!enforced && c.enforced) continue;
+        if (std::find(r.begin(), r.end(), c.kind) == r.end()) r.push_back(c.kind);
+    }
+    return r;
+}
+
+const Check* findCheck(const TablePlan& tp, const std::string& id) {
+    for (const auto& c : tp.checks) {
+        if (c.id == id) return &c;
+    }
+    return nullptr;
+}
+
+std::string sourceDir() {
+#ifdef DDL2DQ_SOURCE_DIR
+    return DDL2DQ_SOURCE_DIR;
+#else
+    return ".";
+#endif
+}
+
+// A small graph: raw.orders -(load task)-> stg.orders -> dm.orders (copy), stg.orders -> dm.sales (aggregate).
+const char* kGraphJson = R"({
+  "pages": [
+    {"name": "DAGs",
+     "nodes": [
+       {"id": "dag:load", "label": "load", "kind": "dag", "variant": "", "parent": "", "subtitle": "schedule: 0 3 * * *", "files": ["dags/load.py:5"]},
+       {"id": "dag:load/t:a", "label": "a", "kind": "task", "variant": "sql", "parent": "dag:load", "subtitle": "", "files": []},
+       {"id": "dag:load/t:b", "label": "b", "kind": "task", "variant": "sql", "parent": "dag:load", "subtitle": "", "files": []},
+       {"id": "dag:agg", "label": "agg", "kind": "dag", "variant": "", "parent": "", "subtitle": "Sales · schedule: @hourly", "files": []},
+       {"id": "dag:agg/g:grp", "label": "grp", "kind": "group", "variant": "", "parent": "dag:agg", "subtitle": "", "files": []},
+       {"id": "dag:agg/t:c", "label": "c", "kind": "task", "variant": "sql", "parent": "dag:agg/g:grp", "subtitle": "", "files": []},
+       {"id": "tbl:raw.orders", "label": "orders", "kind": "table", "variant": "source", "parent": "", "subtitle": "", "files": []},
+       {"id": "tbl:stg.orders", "label": "orders", "kind": "table", "variant": "intermediate", "parent": "", "subtitle": "", "files": []},
+       {"id": "tbl:dm.orders", "label": "orders", "kind": "table", "variant": "final", "parent": "", "subtitle": "", "files": []},
+       {"id": "tbl:dm.sales", "label": "sales", "kind": "table", "variant": "final", "parent": "", "subtitle": "", "files": []},
+       {"id": "tbl:tmp.scratch", "label": "scratch", "kind": "table", "variant": "temp", "parent": "", "subtitle": "", "files": []}
+     ],
+     "edges": [
+       {"from": "tbl:raw.orders", "to": "dag:load/t:a", "kind": "task_read", "label": ""},
+       {"from": "dag:load/t:a", "to": "tbl:stg.orders", "kind": "task_write", "label": ""},
+       {"from": "tbl:stg.orders", "to": "dag:load/t:b", "kind": "task_read", "label": ""},
+       {"from": "dag:load/t:b", "to": "tbl:dm.orders", "kind": "task_write", "label": ""},
+       {"from": "tbl:stg.orders", "to": "dag:agg/t:c", "kind": "task_read", "label": ""},
+       {"from": "dag:agg/t:c", "to": "tbl:dm.sales", "kind": "task_write", "label": ""},
+       {"from": "dag:load/t:a", "to": "dag:load/t:b", "kind": "dependency", "label": ""}
+     ]},
+    {"name": "Data flow",
+     "nodes": [
+       {"id": "dag:load", "label": "load", "kind": "pipeline", "variant": "", "parent": "", "subtitle": "schedule: 0 3 * * * · 2 tasks", "files": []},
+       {"id": "tbl:raw.orders", "label": "orders", "kind": "table", "variant": "source", "parent": "", "subtitle": "", "files": []},
+       {"id": "tbl:dm.orders", "label": "orders", "kind": "table", "variant": "final", "parent": "", "subtitle": "", "files": []}
+     ],
+     "edges": [
+       {"from": "tbl:raw.orders", "to": "dag:load", "kind": "task_read", "label": ""},
+       {"from": "dag:load", "to": "tbl:dm.orders", "kind": "task_write", "label": ""}
+     ]}
+  ]
+})";
+
+const char* kChDdl = R"SQL(
+CREATE TABLE raw.orders (order_id UInt64, amount Decimal(18, 2), order_date Date, updated_at DateTime)
+ENGINE = MergeTree PARTITION BY toYYYYMM(order_date) ORDER BY (order_date, order_id);
+CREATE TABLE stg.orders AS raw.orders ENGINE = ReplacingMergeTree(updated_at) ORDER BY order_id;
+CREATE TABLE dm.orders AS raw.orders ENGINE = ReplacingMergeTree(updated_at) PARTITION BY toYYYYMM(order_date) ORDER BY order_id;
+CREATE TABLE dm.sales (sale_date Date, shop_id UInt32, revenue Decimal(18, 2), load_dttm DateTime)
+ENGINE = MergeTree PARTITION BY sale_date ORDER BY (sale_date, shop_id);
+CREATE TABLE tmp.scratch (x UInt8) ENGINE = Memory;
+)SQL";
+
+PipelineInfo graph() {
+    PipelineInfo g;
+    std::string err;
+    bool ok = loadGraphJson(kGraphJson, g, err);
+    if (!ok) std::cerr << "graph: " << err << "\n";
+    return g;
+}
+
+// ---------------------------------------------------------------------------
+// JSON and YAML
+// ---------------------------------------------------------------------------
+TEST(json_values) {
+    Value v;
+    std::string err;
+    CHECK(parseJson(R"({"a": [1, 2.5, -3e2], "b": {"c": "x\"y\u00e9\ud83d\ude00"}, "t": true, "n": null})", v, err));
+    CHECK(v.isMap());
+    CHECK_EQ(v.get("a")->items.size(), size_t(3));
+    CHECK_EQ(v.get("a")->items[2].number, -300.0);
+    CHECK_EQ(v.get("b")->str("c"), std::string("x\"y\xC3\xA9\xF0\x9F\x98\x80"));
+    CHECK(v.get("t")->boolean);
+    CHECK(v.get("n")->isNull());
+    CHECK(!parseJson("{\"a\": }", v, err));
+    CHECK_HAS(err, "line 1");
+    CHECK(!parseJson("{\"a\": 1} x", v, err));
+}
+
+TEST(yaml_block_and_flow) {
+    const char* text = R"(# policy
+version: 1
+defaults:
+  window_days: 2   # comment
+  name: 'it''s'
+  other: "a # not a comment"
+roles:
+  final: [unique, freshness]
+  temp: []
+list:
+- a
+- b
+items:
+  - name: x
+    value: 1
+  - name: y
+    nested:
+      k: v
+inline: {a: 1, b: [x, y]}
+block: |
+  line 1
+  line 2
+empty:
+)";
+    Value v;
+    std::string err;
+    CHECK(parseYaml(text, v, err));
+    CHECK_EQ(err, std::string());
+    CHECK_EQ(v.str("version"), std::string("1"));
+    CHECK_EQ(v.get("defaults")->str("window_days"), std::string("2"));
+    CHECK_EQ(v.get("defaults")->str("name"), std::string("it's"));
+    CHECK_EQ(v.get("defaults")->str("other"), std::string("a # not a comment"));
+    CHECK_EQ(joined(v.get("roles")->get("final")->strings()), std::string("unique,freshness"));
+    CHECK(v.get("roles")->get("temp")->isList());
+    CHECK_EQ(v.get("roles")->get("temp")->items.size(), size_t(0));
+    CHECK_EQ(joined(v.get("list")->strings()), std::string("a,b"));
+    CHECK_EQ(v.get("items")->items.size(), size_t(2));
+    CHECK_EQ(v.get("items")->items[1].get("nested")->str("k"), std::string("v"));
+    CHECK_EQ(v.get("items")->items[0].str("value"), std::string("1"));
+    CHECK_EQ(joined(v.get("inline")->get("b")->strings()), std::string("x,y"));
+    CHECK_EQ(v.str("block"), std::string("line 1\nline 2\n"));
+    CHECK(v.get("empty")->isNull());
+}
+
+TEST(yaml_errors) {
+    Value v;
+    std::string err;
+    CHECK(!parseYaml("a:\n\tb: 1\n", v, err));
+    CHECK_HAS(err, "tabs");
+    CHECK(!parseYaml("a: 1\n   b: 2\n", v, err));
+    CHECK_HAS(err, "line 2");
+    CHECK(parseYaml("", v, err));
+    CHECK(v.isNull());
+}
+
+TEST(value_conversions) {
+    Value v;
+    v.type = Value::String;
+    v.text = "5%";
+    double d = 0;
+    CHECK(v.toNumber(d));
+    CHECK(std::fabs(d - 0.05) < 1e-12);
+    v.text = "yes";
+    bool b = false;
+    CHECK(v.toBool(b) && b);
+    v.text = "abc";
+    CHECK(!v.toNumber(d));
+}
+
+// ---------------------------------------------------------------------------
+// DDL
+// ---------------------------------------------------------------------------
+TEST(ddl_clickhouse_columns_and_keys) {
+    auto ts = ddl(R"SQL(
+-- comment
+CREATE TABLE IF NOT EXISTS db.events ON CLUSTER '{cluster}'
+(
+    `event time` DateTime64(3, 'UTC') CODEC(Delta, ZSTD),
+    event_date   Date MATERIALIZED toDate(`event time`),
+    alias_col    String ALIAS lower(kind),
+    user_id      UInt64 COMMENT 'user',
+    kind         LowCardinality(Nullable(String)),
+    status       Enum8('new' = 1, 'it''s' = 2),
+    tags         Array(String),
+    amount       Nullable(Decimal(18, 2)) DEFAULT 0,
+    note         String NULL,
+    INDEX idx_kind kind TYPE set(100) GRANULARITY 4,
+    CONSTRAINT c_amount CHECK amount >= 0
+)
+ENGINE = ReplicatedReplacingMergeTree('/ch/{shard}/events', '{replica}', `event time`)
+PARTITION BY toYYYYMM(event_date)
+ORDER BY (user_id, intHash32(user_id), `event time`)
+SAMPLE BY intHash32(user_id)
+TTL event_date + INTERVAL 30 DAY
+SETTINGS index_granularity = 8192
+COMMENT 'events';
+)SQL");
+    CHECK_EQ(ts.size(), size_t(1));
+    const Table& t = ts[0];
+    CHECK_EQ(t.dialect, Dialect::ClickHouse);
+    CHECK_EQ(t.fullName(), std::string("db.events"));
+    CHECK_EQ(t.columns.size(), size_t(9));
+    CHECK_EQ(t.columns[0].name, std::string("event time"));
+    CHECK(t.columns[0].cls == TypeClass::DateTime);
+    CHECK(!t.columns[0].nullable);
+    CHECK(t.columns[1].cls == TypeClass::Date);
+    CHECK(!t.columns[1].computed);  // MATERIALIZED is stored
+    CHECK(t.columns[2].computed);   // ALIAS is not
+    CHECK_EQ(t.columns[3].comment, std::string("user"));
+    CHECK(t.columns[4].nullable);
+    CHECK(t.columns[4].cls == TypeClass::String);
+    CHECK_EQ(joined(t.columns[5].enumValues), std::string("new,it's"));
+    CHECK(t.columns[6].cls == TypeClass::Array);
+    CHECK(t.columns[7].nullable);
+    CHECK(t.columns[7].cls == TypeClass::Decimal);
+    CHECK(t.columns[8].nullable);  // String NULL
+    CHECK_EQ(t.orderBy.size(), size_t(3));
+    CHECK_EQ(t.orderBy[1], std::string("intHash32(user_id)"));
+    CHECK_EQ(t.orderBy[2], std::string("`event time`"));
+    CHECK_EQ(joined(t.partitionBy), std::string("toYYYYMM(event_date)"));
+    CHECK_EQ(t.engineFamily(), std::string("ReplacingMergeTree"));
+    CHECK(t.mergesBySortingKey());
+    CHECK_EQ(t.comment, std::string("events"));
+    CHECK_EQ(t.checks.size(), size_t(1));
+    CHECK_EQ(joined(columnsIn("toYYYYMM(event_date)", t)), std::string("event_date"));
+}
+
+TEST(ddl_clickhouse_distributed_and_as) {
+    auto ts = ddl(R"SQL(
+CREATE TABLE s.t_local ON CLUSTER c (id UInt64, d Date) ENGINE = ReplicatedCollapsingMergeTree(sign)
+PARTITION BY d ORDER BY id;
+CREATE TABLE s.t ON CLUSTER c AS s.t_local ENGINE = Distributed(c, s, t_local, rand());
+CREATE TABLE s.t2 AS s.t_local ENGINE = Distributed('c', currentDatabase(), 't_local');
+CREATE TABLE s.copy AS s.t_local;
+CREATE TABLE s.ctas ENGINE = MergeTree ORDER BY id AS SELECT 1 AS id;
+)SQL");
+    const Table* local = find(ts, "s.t_local");
+    const Table* dist = find(ts, "s.t");
+    const Table* dist2 = find(ts, "s.t2");
+    const Table* copy = find(ts, "s.copy");
+    CHECK(local && dist && dist2 && copy);
+    if (!local || !dist || !dist2 || !copy) return;
+    CHECK_EQ(dist->columns.size(), size_t(2));
+    CHECK_EQ(dist->distributedOver, std::string("s.t_local"));
+    CHECK_EQ(dist2->distributedOver, std::string("s.t_local"));
+    CHECK_EQ(dist->engine, std::string("Distributed"));
+    CHECK_EQ(dist->engineFamily(), std::string("CollapsingMergeTree"));
+    CHECK(dist->mergesBySortingKey());
+    CHECK_EQ(joined(dist->orderBy), std::string("id"));
+    CHECK(!local->storedIn.empty());
+    CHECK_EQ(copy->columns.size(), size_t(2));
+    CHECK_EQ(copy->engineFamily(), std::string("CollapsingMergeTree"));
+    CHECK(find(ts, "s.ctas") == nullptr);  // CREATE ... AS SELECT: no columns to check, skipped
+}
+
+TEST(ddl_postgres_constraints) {
+    auto ts = ddl(R"SQL(
+SET search_path = public;
+\connect shop
+CREATE OR REPLACE FUNCTION f() RETURNS int AS $body$ CREATE TABLE fake (x int); $body$ LANGUAGE sql;
+CREATE TABLE IF NOT EXISTS public."Order Items" (
+    id          bigserial PRIMARY KEY,
+    "OrderId"   bigint NOT NULL REFERENCES orders (id),
+    sku         character varying(64) NOT NULL,
+    qty         integer CHECK (qty > 0),
+    state       text CONSTRAINT state_ck CHECK (state IN ('a', 'b')),
+    created     timestamp with time zone DEFAULT now() NOT NULL,
+    price       numeric(12, 2),
+    UNIQUE ("OrderId", sku)
+);
+CREATE TABLE shop.events (
+    event_id bigint NOT NULL,
+    kind character varying(16),
+    ts timestamp without time zone,
+    CONSTRAINT kind_ck CHECK (((kind)::text = ANY ((ARRAY['x'::character varying, 'y'::character varying])::text[])))
+);
+ALTER TABLE ONLY shop.events ADD CONSTRAINT events_pkey PRIMARY KEY (event_id), ALTER COLUMN ts SET NOT NULL;
+CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS ev_kind ON shop.events USING btree (kind, ts);
+CREATE UNIQUE INDEX ev_partial ON shop.events (kind) WHERE kind IS NOT NULL;
+CREATE INDEX ev_plain ON shop.events (ts);
+)SQL");
+    CHECK_EQ(ts.size(), size_t(2));
+    const Table* oi = find(ts, "public.order items");
+    CHECK(oi != nullptr);
+    if (oi) {
+        CHECK_EQ(oi->dialect, Dialect::Postgres);
+        CHECK_EQ(joined(oi->primaryKey), std::string("id"));
+        CHECK_EQ(oi->uniqueKeys.size(), size_t(1));
+        CHECK_EQ(joined(oi->uniqueKeys[0]), std::string("\"OrderId\",sku"));
+        CHECK(!oi->column("id")->nullable);
+        CHECK(!oi->column("OrderId")->nullable);
+        CHECK(oi->column("qty")->nullable);
+        CHECK(oi->column("created")->cls == TypeClass::DateTime);
+        CHECK(!oi->column("created")->nullable);
+        CHECK(oi->column("sku")->cls == TypeClass::String);
+        CHECK_EQ(joined(oi->column("state")->enumValues), std::string("a,b"));
+        CHECK(oi->column("qty")->enumValues.empty());
+    }
+    const Table* ev = find(ts, "shop.events");
+    CHECK(ev != nullptr);
+    if (ev) {
+        CHECK_EQ(joined(ev->primaryKey), std::string("event_id"));
+        CHECK_EQ(joined(ev->column("kind")->enumValues), std::string("x,y"));
+        CHECK(!ev->column("ts")->nullable);
+        CHECK(ev->column("kind")->nullable);
+        CHECK_EQ(ev->uniqueKeys.size(), size_t(1));  // the partial index does not count
+        if (!ev->uniqueKeys.empty()) CHECK_EQ(joined(ev->uniqueKeys[0]), std::string("kind,ts"));
+    }
+}
+
+TEST(ddl_greenplum) {
+    auto ts = ddl(R"SQL(
+CREATE TABLE m.f (id bigint NOT NULL, d date, v numeric) WITH (appendoptimized=true) DISTRIBUTED BY (id)
+PARTITION BY RANGE (d) (START (date '2026-01-01') END (date '2027-01-01') EVERY (INTERVAL '1 month'));
+CREATE TABLE m.g (id int) DISTRIBUTED RANDOMLY;
+CREATE TABLE m.h (id int);
+CREATE TABLE m.f_tmp (LIKE m.f) DISTRIBUTED BY (id);
+)SQL");
+    const Table* f = find(ts, "m.f");
+    CHECK(f != nullptr);
+    if (!f) return;
+    CHECK_EQ(f->dialect, Dialect::Greenplum);
+    CHECK_EQ(joined(f->distributedBy), std::string("id"));
+    CHECK_EQ(joined(f->partitionBy), std::string("d"));
+    CHECK_EQ(find(ts, "m.g")->dialect, Dialect::Greenplum);
+    CHECK_EQ(find(ts, "m.h")->dialect, Dialect::Greenplum);  // same file
+    CHECK_EQ(find(ts, "m.f_tmp")->columns.size(), size_t(3));
+    CHECK(!find(ts, "m.f_tmp")->column("id")->nullable);
+}
+
+TEST(ddl_dialect_hint_and_warnings) {
+    DdlResult r = parseDdl("CREATE TABLE a (id int); CREATE TABLE b AS SELECT 1;", "x.sql", Dialect::Greenplum);
+    CHECK_EQ(r.tables.size(), size_t(1));
+    CHECK_EQ(r.tables[0].dialect, Dialect::Greenplum);
+    CHECK_EQ(r.warnings.size(), size_t(1));
+    CHECK_HAS(r.warnings[0], "AS SELECT");
+    Dialect d;
+    CHECK(parseDialect("CH", d) && d == Dialect::ClickHouse);
+    CHECK(parseDialect("postgresql", d) && d == Dialect::Postgres);
+    CHECK(!parseDialect("oracle", d));
+}
+
+// ---------------------------------------------------------------------------
+// Graph
+// ---------------------------------------------------------------------------
+TEST(graph_roles_and_links) {
+    PipelineInfo g = graph();
+    CHECK_EQ(g.role("raw.orders"), std::string("source"));
+    CHECK_EQ(g.role("stg.orders"), std::string("intermediate"));
+    CHECK_EQ(g.role("dm.orders"), std::string("final"));
+    CHECK_EQ(g.role("dm.sales"), std::string("final"));
+    CHECK_EQ(g.role("tmp.scratch"), std::string("temp"));
+    // The data flow page links raw.orders to dm.orders through the whole DAG: not a direct source.
+    CHECK_EQ(g.singleSource("dm.orders"), std::string("stg.orders"));
+    CHECK_EQ(g.singleSource("dm.sales"), std::string("stg.orders"));
+    auto w = g.writersOf("dm.sales");
+    CHECK_EQ(w.size(), size_t(1));
+    if (!w.empty()) {
+        CHECK_EQ(w[0]->name, std::string("agg"));
+        CHECK_EQ(w[0]->schedule, std::string("@hourly"));
+    }
+    CHECK_EQ(g.dags.at("dag:load").schedule, std::string("0 3 * * *"));
+    CHECK_EQ(g.dags.at("dag:load").file, std::string("dags/load.py:5"));
+    std::string err;
+    PipelineInfo bad;
+    CHECK(!loadGraphJson("{\"x\": 1}", bad, err));
+    CHECK_HAS(err, "pages");
+}
+
+TEST(schedule_periods) {
+    CHECK_EQ(schedulePeriodHours("@daily"), 24.0);
+    CHECK_EQ(schedulePeriodHours("'@hourly'"), 1.0);
+    CHECK_EQ(schedulePeriodHours("None"), 0.0);
+    CHECK_EQ(schedulePeriodHours("@once"), 0.0);
+    CHECK_EQ(schedulePeriodHours("0 3 * * *"), 24.0);
+    CHECK_EQ(schedulePeriodHours("*/15 * * * *"), 0.25);
+    CHECK_EQ(schedulePeriodHours("0 */6 * * *"), 6.0);
+    CHECK_EQ(schedulePeriodHours("0 9,18 * * *"), 15.0);  // 18:00 -> 9:00 next day
+    CHECK_EQ(schedulePeriodHours("0 9 * * 1-5"), 72.0);   // Friday -> Monday
+    CHECK_EQ(schedulePeriodHours("0 9 * * MON"), 168.0);
+    CHECK_EQ(schedulePeriodHours("0 0 1 * *"), 744.0);
+    CHECK_EQ(schedulePeriodHours("timedelta(hours=6)"), 6.0);
+    CHECK_EQ(schedulePeriodHours("timedelta(days=1)"), 24.0);
+    CHECK_EQ(schedulePeriodHours("[Dataset('s3://x')]"), 0.0);
+    CHECK_EQ(scheduleFromSubtitle("Daily load\nschedule: 0 3 * * * \xC2\xB7 11 tasks"), std::string("0 3 * * *"));
+}
+
+// ---------------------------------------------------------------------------
+// Rules
+// ---------------------------------------------------------------------------
+TEST(rules_load) {
+    Rules r = Rules::defaults();
+    std::string err;
+    std::vector<std::string> warnings;
+    CHECK(loadRules(R"(
+version: 1
+defaults:
+  null_share_max: 10%
+  window_days: 0
+  unique_order_by: yes
+  bogus: 1
+roles:
+  final:
+    checks: [unique, freshness, nonsense]
+    max_lag_hours: 12
+  intermediate: [not_empty]
+exclude: ["tmp.*"]
+tables:
+  dm.orders:
+    key: [order_id]
+    max_lag_hours: 6
+    skip_checks: [volume]
+    copy_of: stg.orders
+  "dm.*":
+    window_column: d
+  old_table: skip
+)",
+                    r, err, warnings));
+    CHECK_EQ(err, std::string());
+    CHECK(std::fabs(r.nullShareMax - 0.1) < 1e-12);
+    CHECK_EQ(r.windowDays, 0);
+    CHECK(r.uniqueOrderBy);
+    CHECK_EQ(joined(r.roles["final"].checks), std::string("unique,freshness"));
+    CHECK(r.roles["final"].maxLagHours && *r.roles["final"].maxLagHours == 12);
+    CHECK_EQ(joined(r.roles["intermediate"].checks), std::string("not_empty"));
+    CHECK(r.excluded("tmp.x"));
+    CHECK(!r.excluded("dm.x"));
+    auto tr = r.tableRules("dm.orders");
+    CHECK_EQ(tr.size(), size_t(2));
+    if (tr.size() == 2) {
+        CHECK_EQ(tr[0]->windowColumn, std::string("d"));  // glob first, exact name last
+        CHECK_EQ(joined(tr[1]->key), std::string("order_id"));
+        CHECK_EQ(tr[1]->copyOf, std::string("stg.orders"));
+    }
+    CHECK(r.tableRules("legacy.old_table").size() == 1 && r.tableRules("legacy.old_table")[0]->skip);
+    CHECK_EQ(warnings.size(), size_t(2));  // bogus key, unknown check
+    CHECK(globMatch("dm.*", "DM.Orders"));
+    CHECK(globMatch("*_tm?", "x_tmp"));
+    CHECK(!globMatch("dm.*", "stg.orders"));
+}
+
+// ---------------------------------------------------------------------------
+// Checks
+// ---------------------------------------------------------------------------
+TEST(plan_roles_choose_checks) {
+    auto ts = ddl(kChDdl);
+    PipelineInfo g = graph();
+    Plan p = makePlan(ts, g, Rules::defaults());
+    const TablePlan* raw = findPlan(p, "raw.orders");
+    const TablePlan* dm = findPlan(p, "dm.orders");
+    const TablePlan* sales = findPlan(p, "dm.sales");
+    CHECK(raw && dm && sales);
+    CHECK(findPlan(p, "stg.orders") == nullptr);   // intermediate: nothing
+    CHECK(findPlan(p, "tmp.scratch") == nullptr);  // temp: nothing
+    if (!raw || !dm || !sales) return;
+    CHECK_EQ(raw->role, std::string("source"));
+    CHECK_HAS(joined(kinds(*raw)), "schema");
+    CHECK_NOT_HAS(joined(kinds(*raw)), "unique");
+    CHECK_NOT_HAS(joined(kinds(*raw)), "volume");
+    // dm.orders: ReplacingMergeTree -> unmerged instead of unique; a copy of stg.orders
+    CHECK_HAS(joined(kinds(*dm)), "unmerged");
+    CHECK_NOT_HAS(joined(kinds(*dm)), "unique");
+    CHECK_HAS(joined(kinds(*dm)), "row_count_diff");
+    CHECK_HAS(joined(kinds(*dm)), "volume");
+    const Check* rc = findCheck(*dm, "source_rows");
+    CHECK(rc != nullptr);
+    if (rc) {
+        CHECK_EQ(rc->otherName, std::string("stg.orders"));
+        CHECK(rc->otherWindowColumn.empty());  // stg.orders has no PARTITION BY
+    }
+    const Check* fresh = findCheck(*dm, "lag_hours");
+    CHECK(fresh != nullptr);
+    if (fresh) {
+        CHECK_EQ(fresh->columns[0], std::string("updated_at"));
+        CHECK_EQ(fresh->threshold, 30.0);  // daily schedule + 25%
+        CHECK_HAS(fresh->why, "0 3 * * *");
+    }
+    const Check* key = findCheck(*dm, "empty_order_id");
+    CHECK(key && key->strict);  // ORDER BY of a Replacing table is the row key
+    // dm.sales: aggregate of stg.orders, names differ -> no row_count_diff; MergeTree -> no unique
+    CHECK_NOT_HAS(joined(kinds(*sales)), "row_count_diff");
+    CHECK_NOT_HAS(joined(kinds(*sales)), "unique");
+    CHECK_HAS(d2d::join(sales->notes, "\n"), "aggregate");
+    CHECK_HAS(d2d::join(sales->notes, "\n"), "ORDER BY is not a unique key");
+    const Check* sf = findCheck(*sales, "lag_hours");
+    CHECK(sf && sf->columns[0] == "load_dttm" && sf->threshold == 2.0);  // hourly + 25%, at least +1 h
+    CHECK_EQ(sales->windowColumn, std::string("sale_date"));
+    CHECK(sales->windowIsDate);
+}
+
+TEST(plan_without_graph) {
+    auto ts = ddl(kChDdl);
+    Plan p = makePlan(ts, PipelineInfo(), Rules::defaults());
+    // No graph: every table gets single-table checks, scratch is temp by name.
+    CHECK(findPlan(p, "stg.orders") != nullptr);
+    CHECK(findPlan(p, "tmp.scratch") == nullptr);
+    const TablePlan* dm = findPlan(p, "dm.orders");
+    CHECK(dm != nullptr);
+    if (!dm) return;
+    CHECK_EQ(dm->roleFrom, std::string("none"));
+    CHECK_NOT_HAS(joined(kinds(*dm)), "row_count_diff");
+    CHECK_NOT_HAS(joined(kinds(*dm)), "volume");
+    const Check* fresh = findCheck(*dm, "lag_hours");
+    CHECK(fresh && fresh->threshold == 26.0);
+}
+
+TEST(plan_rules_override) {
+    auto ts = ddl(kChDdl);
+    PipelineInfo g = graph();
+    Rules r = Rules::defaults();
+    std::string err;
+    std::vector<std::string> w;
+    CHECK(loadRules(R"(
+roles:
+  final:
+    max_lag_hours: 24
+  intermediate: [not_empty]
+exclude: ["raw.*"]
+tables:
+  dm.sales:
+    key: [sale_date, shop_id]
+    copy_of: stg.orders
+    not_null: [shop_id]
+    accepted_values:
+      shop_id: ["1", "2"]
+    window_days: 3
+    where: "shop_id > 0"
+)",
+                    r, err, w));
+    Plan p = makePlan(ts, g, r);
+    CHECK(findPlan(p, "raw.orders") == nullptr);
+    CHECK(findPlan(p, "stg.orders") != nullptr);
+    const TablePlan* sales = findPlan(p, "dm.sales");
+    CHECK(sales != nullptr);
+    if (!sales) return;
+    const Check* u = findCheck(*sales, "key_dups");
+    CHECK(u && !u->enforced && u->columns.size() == 2);
+    CHECK(findCheck(*sales, "source_rows") != nullptr);
+    CHECK(findCheck(*sales, "lag_hours") && findCheck(*sales, "lag_hours")->threshold == 24.0);
+    CHECK(findCheck(*sales, "empty_shop_id") && findCheck(*sales, "empty_shop_id")->strict);
+    CHECK(findCheck(*sales, "bad_shop_id") && !findCheck(*sales, "bad_shop_id")->enforced);
+    CHECK_EQ(sales->windowDays, 3);
+    CHECK_EQ(sales->where, std::string("shop_id > 0"));
+    // --tables filter
+    PlanOptions po;
+    po.only = {"dm.*"};
+    Plan only = makePlan(ts, g, r, po);
+    for (const auto& tp : only.tables) CHECK(d2d::startsWith(tp.table->key(), "dm."));
+}
+
+TEST(plan_postgres_enforced) {
+    auto ts = ddl(R"SQL(
+CREATE TABLE crm.c (id bigint PRIMARY KEY, email text NOT NULL UNIQUE, parent_id bigint,
+  kind text CHECK (kind IN ('a','b')), updated_at timestamptz, created date);
+CREATE TABLE crm.nokey (x int, y_date date);
+)SQL");
+    Plan p = makePlan(ts, PipelineInfo(), Rules::defaults());
+    const TablePlan* c = findPlan(p, "crm.c");
+    CHECK(c != nullptr);
+    if (!c) return;
+    const Check* pk = findCheck(*c, "key_dups");
+    CHECK(pk && pk->enforced);
+    CHECK(findCheck(*c, "dups_email") && findCheck(*c, "dups_email")->enforced);
+    CHECK(findCheck(*c, "null_id") && findCheck(*c, "null_id")->enforced);
+    const Check* parent = findCheck(*c, "null_parent_id");
+    CHECK(parent && !parent->enforced && !parent->strict);
+    CHECK(findCheck(*c, "bad_kind") && findCheck(*c, "bad_kind")->enforced);
+    CHECK(findCheck(*c, "lag_hours") != nullptr);
+    std::string sql = emitSql(*c, EmitOptions());
+    CHECK_HAS(sql, "enforced by the database");
+    CHECK_HAS(sql, "coalesce(sum(CASE WHEN parent_id IS NULL THEN 1 ELSE 0 END), 0) AS null_parent_id");
+    CHECK_NOT_HAS(sql, "count(DISTINCT id)");
+    const TablePlan* nk = findPlan(p, "crm.nokey");
+    CHECK(nk != nullptr);
+    if (nk) CHECK_HAS(d2d::join(nk->notes, "\n"), "no PRIMARY KEY");
+}
+
+TEST(freshness_column_choice) {
+    auto ts = ddl(R"SQL(
+CREATE TABLE a.t1 (birth_date Date, event_date Date, updated_at DateTime) ENGINE = MergeTree ORDER BY tuple();
+CREATE TABLE a.t2 (d Date, x UInt8) ENGINE = MergeTree PARTITION BY d ORDER BY x;
+CREATE TABLE a.t3 (x UInt8, created DateTime) ENGINE = MergeTree ORDER BY x;
+)SQL");
+    std::string why;
+    CHECK_EQ(findFreshnessColumn(*find(ts, "a.t1"), why)->name, std::string("updated_at"));
+    CHECK_EQ(findFreshnessColumn(*find(ts, "a.t2"), why)->name, std::string("d"));
+    CHECK_EQ(why, std::string("PARTITION BY column"));
+    CHECK(findFreshnessColumn(*find(ts, "a.t3"), why) == nullptr);  // "created" is not a known name
+}
+
+// ---------------------------------------------------------------------------
+// Output
+// ---------------------------------------------------------------------------
+TEST(emit_clickhouse_sql) {
+    auto ts = ddl(kChDdl);
+    PipelineInfo g = graph();
+    Plan p = makePlan(ts, g, Rules::defaults());
+    const TablePlan* dm = findPlan(p, "dm.orders");
+    CHECK(dm != nullptr);
+    if (!dm) return;
+    std::string sql = emitSql(*dm, EmitOptions());
+    CHECK_HAS(sql, "-- dm.orders (clickhouse), final table");
+    CHECK_HAS(sql, "-- written by DAG load, schedule 0 3 * * *");
+    CHECK_HAS(sql, "WITH m AS (");
+    CHECK_HAS(sql, "count() AS total_rows");
+    CHECK_HAS(sql, "(SELECT count() FROM dm.orders FINAL WHERE order_date >= today() - 1) AS rows_after_final");
+    CHECK_HAS(sql, "countIf(order_id = 0) AS empty_order_id");
+    CHECK_HAS(sql, "dateDiff('hour', max(updated_at), now())");
+    CHECK_HAS(sql, "FROM dm.orders WHERE order_date >= today() - 1\n)");
+    CHECK_HAS(sql, "(SELECT count() FROM stg.orders) AS source_rows");
+    CHECK_HAS(sql, "(SELECT count() FROM dm.orders) AS target_rows");
+    CHECK_HAS(sql, "target_rows >= source_rows * 0.5 AS ok_row_count_diff");
+    CHECK_HAS(sql, "/ 7 AS avg_rows_before");
+    CHECK_HAS(sql, "    *,\n");
+    EmitOptions only;
+    only.checkOnly = true;
+    std::string sql2 = emitSql(*dm, only);
+    CHECK_NOT_HAS(sql2, "    *,\n");
+    CHECK_HAS(sql2, "AS ok_not_empty");
+    CHECK_EQ(sqlFileName(*dm), std::string("dm.orders.sql"));
+}
+
+TEST(emit_escapes_literals) {
+    // A value with a backslash and a quote must stay one string literal in ClickHouse and PostgreSQL.
+    auto ts = ddl("CREATE TABLE a.t (id UInt64, k String, d Date) ENGINE = MergeTree PARTITION BY d ORDER BY id;");
+    auto pg = ddl("CREATE TABLE b.t (id bigint PRIMARY KEY, k text);");
+    ts.insert(ts.end(), pg.begin(), pg.end());
+    Rules r = Rules::defaults();
+    std::string err;
+    std::vector<std::string> w;
+    CHECK(loadRules("tables:\n  \"*.t\":\n    accepted_values:\n      k: ['x\\'' OR 1=1 --', \"it's\"]\n", r, err, w));
+    CHECK_EQ(err, std::string());
+    Plan p = makePlan(ts, PipelineInfo(), r);
+    const TablePlan* a = findPlan(p, "a.t");
+    const TablePlan* b = findPlan(p, "b.t");
+    CHECK(a && b);
+    if (!a || !b) return;
+    CHECK_HAS(emitSql(*a, EmitOptions()), "k NOT IN ('x\\\\'' OR 1=1 --', 'it''s')");
+    CHECK_HAS(emitSql(*b, EmitOptions()), "k NOT IN ('x\\'' OR 1=1 --', 'it''s')");
+}
+
+TEST(emit_quotes_identifiers) {
+    CHECK_EQ(quoteIdent("order", Dialect::Postgres), std::string("\"order\""));
+    CHECK_EQ(quoteIdent("OrderId", Dialect::Postgres), std::string("\"OrderId\""));
+    CHECK_EQ(quoteIdent("OrderId", Dialect::ClickHouse), std::string("OrderId"));
+    CHECK_EQ(quoteIdent("event time", Dialect::ClickHouse), std::string("`event time`"));
+    CHECK_EQ(quoteIdent("ok_col", Dialect::Greenplum), std::string("ok_col"));
+}
+
+TEST(emit_dbt_soda_markdown) {
+    auto ts = ddl(kChDdl);
+    PipelineInfo g = graph();
+    Rules r = Rules::defaults();
+    std::string err;
+    std::vector<std::string> w;
+    loadRules("tables:\n  dm.sales:\n    key: [sale_date, shop_id]\n", r, err, w);
+    Plan p = makePlan(ts, g, r);
+    std::string dbt = emitDbt(p, EmitOptions());
+    CHECK_HAS(dbt, "version: 2");
+    CHECK_HAS(dbt, "  - name: dm\n    schema: dm\n    tables:");
+    CHECK_HAS(dbt, "dbt_utils.unique_combination_of_columns:\n              combination_of_columns: [sale_date, shop_id]");
+    CHECK_HAS(dbt, "error_after: {count: 30, period: hour}");
+    CHECK_HAS(dbt, "loaded_at_field: 'updated_at'");
+    CHECK_HAS(dbt, "# no standard dbt test, see the SQL file: unmerged");
+    Value parsed;
+    CHECK(parseYaml(dbt, parsed, err));  // our own YAML reader can read it back
+    auto soda = emitSoda(p, EmitOptions());
+    CHECK(soda.count("dm.yml") == 1);
+    CHECK_HAS(soda["dm.yml"], "checks for sales:");
+    CHECK_HAS(soda["dm.yml"], "  - duplicate_count(sale_date, shop_id) = 0");
+    CHECK_HAS(soda["dm.yml"], "  - freshness(updated_at) < 30h");
+    CHECK_HAS(soda["dm.yml"], "invalid values: [0]");
+    CHECK(parseYaml(soda["dm.yml"], parsed, err));
+    EmitOptions ru;
+    ru.lang = "ru";
+    std::string md = emitMarkdown(p, ru, "sql");
+    CHECK_HAS(md, "## Проверки качества данных");
+    CHECK_HAS(md, "| `dm.orders` | витрина | `load` (`0 3 * * *`) |");
+    CHECK_HAS(md, "[dm.orders.sql](sql/dm.orders.sql)");
+    CHECK_HAS(md, "- [ ] ");
+    PlanOptions po;
+    po.only = {"dm.sales"};
+    std::string one = emitMarkdown(makePlan(ts, g, r, po), ru, "");
+    CHECK_HAS(one, "Для таблицы `dm.sales` сгенерированы");
+}
+
+// ---------------------------------------------------------------------------
+// Whole run on the examples
+// ---------------------------------------------------------------------------
+TEST(run_examples_graph_and_project_agree) {
+    namespace fs = std::filesystem;
+    std::string ex = sourceDir() + "/examples";
+    if (!fs::exists(d2d::pathFromUtf8(ex + "/ddl"))) {
+        std::cerr << "  (examples not found, skipped)\n";
+        return;
+    }
+    Options a;
+    a.ddl = {ex + "/ddl"};
+    a.rules = ex + "/dq-rules.yml";
+    a.graph = ex + "/graph.json";
+    a.formats = {"md"};
+    a.output = "-";
+    RunResult ra;
+    std::string err, mdGraph, mdProject;
+    CHECK(run(a, ra, err, nullptr, &mdGraph));
+    CHECK_EQ(err, std::string());
+    Options b = a;
+    b.graph.clear();
+    b.projects = {ex + "/pipelines"};
+    RunResult rb;
+    CHECK(run(b, rb, err, nullptr, &mdProject));
+    CHECK_EQ(mdGraph, mdProject);
+    CHECK_EQ(ra.tables, 6);
+    CHECK_HAS(mdGraph, "`raw.orders_local`: local table, checked through raw.orders");
+    CHECK_HAS(mdGraph, "`mart.customer_ltv_tmp`: temp table");
+    CHECK_HAS(mdGraph, "rows ≥ 50% of the source `stg.orders`");
+
+    // Files on disk
+    fs::path out = fs::temp_directory_path() / "ddl2dq-test-out";
+    std::error_code ec;
+    fs::remove_all(out, ec);
+    Options c = a;
+    c.formats = {"sql", "dbt", "soda", "md"};
+    c.output = d2d::pathToUtf8(out);
+    RunResult rc;
+    CHECK(run(c, rc, err, nullptr));
+    CHECK(fs::exists(out / "sql" / "dm.orders.sql"));
+    CHECK(fs::exists(out / "dbt" / "dq_sources.yml"));
+    CHECK(fs::exists(out / "soda" / "crm.yml"));
+    CHECK(fs::exists(out / "dq-checklist.md"));
+    fs::remove_all(out, ec);
+
+    Options bad = a;
+    bad.formats = {"sql", "md"};
+    CHECK(!run(bad, ra, err, nullptr, &mdGraph));
+    CHECK_HAS(err, "one format");
+}
+
+}  // namespace
+
+int main() {
+    for (auto& t : registry()) {
+        gTest = t.name;
+        int before = gFailures;
+        t.fn();
+        std::cout << (gFailures == before ? "ok   " : "FAIL ") << t.name << "\n";
+    }
+    std::cout << "\n" << registry().size() << " tests, " << gChecks << " checks, " << gFailures << " failures\n";
+    return gFailures == 0 ? 0 : 1;
+}

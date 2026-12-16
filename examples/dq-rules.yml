@@ -1,0 +1,26 @@
+# Data quality policy of the project. All keys are optional.
+version: 1
+
+defaults:
+  window_days: 1          # checks read rows from today - 1 (0: the whole table)
+  null_share_max: 0.05    # up to 5% NULL in a nullable key-like column
+  empty_share_max: 0.05   # up to 5% placeholders ('', 0, 1970-01-01)
+  row_count_drop_max: 0.5 # a copy may have at most 50% fewer rows than its source
+  freshness_grace: 0.25   # SLA = schedule period + 25%
+
+roles:
+  final:
+    max_lag_hours: 24     # every final table: data not older than 24 hours
+  temp: []                # nothing for temporary tables
+
+exclude:
+  - "*_backup"
+
+tables:
+  raw.orders:
+    accepted_values:
+      source: [web, app, shop]
+  dm.daily_sales:
+    key: [sale_date, shop_id]
+    freshness_column: load_dttm
+  crm.customer_events: skip

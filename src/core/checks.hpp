@@ -13,7 +13,7 @@ namespace dq {
 
 struct Check {
     std::string kind;   // not_empty, schema, unique, unmerged, not_null, empty_values, freshness,
-                        // accepted_values, row_count_diff, volume (see rules.hpp)
+                        // accepted_values, row_count_diff, volume, unknown_values, new_values, orphan_values (see rules.hpp)
     std::string id;     // metric name in SQL: total_rows, key_dups, null_customer_id ...
     std::vector<std::string> columns;  // columns the check is about
     std::vector<std::string> exprs;    // key expressions (ClickHouse sorting key may hold functions)
@@ -27,7 +27,9 @@ struct Check {
     const Table* other = nullptr;
     std::string otherName;
     std::string otherWindowColumn;
-    int periodDays = 0;  // volume: days for the average
+    int periodDays = 0;  // volume: days for the average; new_values: days of history
+    bool warn = false;   // a warning: the data is wrong but nothing fails (SQL: warn_* column, dbt: severity warn)
+    std::vector<std::string> details;  // where it comes from, one line each: the code that uses the values
 };
 
 struct TablePlan {

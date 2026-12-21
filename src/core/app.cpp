@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <set>
 
+#include "python.hpp"
 #include "util.hpp"
 
 // The vendored dag2drawio core has its own app.hpp: include it by path.
@@ -112,6 +113,29 @@ bool loadGraph(const Options& opt, PipelineInfo& info, RunResult& res, std::stri
         std::vector<d2d::Graph> pages = d2d::buildGraphs(files, d, stats);
         for (auto& w : stats.warnings) res.warnings.push_back(w);
         addGraphs(pages, info);
+        // The SQL itself: which values and joins the code uses.
+        info.haveSql = true;
+        for (const auto& f : files) {
+            auto add = [&](std::vector<WriteQuery> ws) {
+                for (auto& w : ws) info.writes.push_back(std::move(w));
+            };
+            if (f.isSql) {
+                add(parseWrites(f.text, f.path));
+            } else if (d2d::endsWith(d2d::toLower(f.path), ".py") && d2d::looksLikePipelineCode(f.text)) {
+                d2d::PyOptions po;
+                po.path = f.path;
+                std::string stem = f.path.substr(f.path.rfind('/') == std::string::npos ? 0 : f.path.rfind('/') + 1);
+                if (stem.rfind('.') != std::string::npos) stem = stem.substr(0, stem.rfind('.'));
+                d2d::PyAnalysis pa = d2d::analyzePython(f.text, stem, po);
+                for (const auto& dag : pa.dags) {
+                    for (const auto& t : dag.tasks) {
+                        for (const auto& sql : t.sqlTexts) add(parseWrites(sql, f.path, t.line));
+                        for (const auto& sql : t.codeSql) add(parseWrites(sql, f.path, t.line));
+                    }
+                }
+            }
+        }
+        res.sqlWrites = static_cast<int>(info.writes.size());
     }
     res.graphTables = static_cast<int>(info.roles.size());
     res.dags = static_cast<int>(info.dags.size());
@@ -149,6 +173,8 @@ bool generate(const Options& opt, Generated& out, RunResult& res, std::string& e
     PlanOptions po;
     po.only = opt.only;
     out.plan = makePlan(out.tables, out.graph, rules, po);
+    if (!out.graph.haveSql && log)
+        log("unknown_values and orphan_values read the SQL of the pipelines: give the project folders (--project)");
     res.tables = static_cast<int>(out.plan.tables.size());
     res.skipped = static_cast<int>(out.plan.skipped.size());
     for (const auto& tp : out.plan.tables) {

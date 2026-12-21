@@ -146,6 +146,39 @@ public:
                 for (const auto& v : c.values) vals.push_back(sqlString(v, ch_));
                 metrics.emplace_back(countIf(col(c.columns[0]) + " NOT IN (" + join(vals, ", ") + ")"), c.id);
                 oks.emplace_back(c.id + " = 0", "ok_" + c.id);
+            } else if (c.kind == "unknown_values") {
+                std::vector<std::string> vals;
+                for (const auto& v : c.values) vals.push_back(sqlString(v, ch_));
+                const std::string x = col(c.columns[0]);
+                std::string cond = x + " IS NOT NULL AND " + x + " NOT IN (" + join(vals, ", ") + ")";
+                metrics.emplace_back(countIf(cond), c.id);
+                metrics.emplace_back(sample(x, cond), c.id + "_sample");
+                flag(c, c.id + " = 0");
+            } else if (c.kind == "new_values") {
+                const std::string x = col(c.columns[0]), w = col(tp_.windowColumn);
+                std::string extra = tp_.where.empty() ? "" : " AND (" + tp_.where + ")";
+                std::string before = "SELECT DISTINCT " + x + " FROM " + self + " WHERE " + w + " >= " + today() + " - " +
+                                     std::to_string(tp_.windowDays + c.periodDays) + " AND " + w + " < " + today() + " - " +
+                                     std::to_string(tp_.windowDays) + " AND " + x + " IS NOT NULL" + extra;
+                std::string cond = x + " IS NOT NULL AND " + x + notIn(nullptr) + "(" + before + ")";
+                metrics.emplace_back(countIf(cond), c.id);
+                metrics.emplace_back(sample(x, cond), c.id + "_sample");
+                flag(c, c.id + " = 0");
+            } else if (c.kind == "orphan_values") {
+                std::vector<std::string> mine, theirs, present;
+                for (const auto& x : c.columns) {
+                    mine.push_back(col(x));
+                    present.push_back(col(x) + " IS NOT NULL");
+                }
+                for (const auto& x : c.exprs) theirs.push_back(quoteIdent(x, d_));
+                std::string ref = c.other ? tableRef(*c.other) : nameRef(c.otherName, d_);
+                std::string lhs = mine.size() == 1 ? mine[0] : "(" + join(mine, ", ") + ")";
+                std::string cond = join(present, " AND ") + " AND " + lhs + notIn(c.other) + "(SELECT " + join(theirs, ", ") +
+                                   " FROM " + ref + ")";
+                metrics.emplace_back(countIf(cond), c.id);
+                std::string key = mine.size() == 1 ? mine[0] : (ch_ ? "tuple(" : "ROW(") + join(mine, ", ") + ")";
+                metrics.emplace_back(sample(key, cond), c.id + "_sample");
+                flag(c, c.id + " = 0");
             } else if (c.kind == "row_count_diff") {
                 bool windows = !tp_.windowColumn.empty() && !c.otherWindowColumn.empty();
                 std::string src = c.other ? tableRef(*c.other) : nameRef(c.otherName, d_);
@@ -171,6 +204,13 @@ public:
                 oks.emplace_back("rows_last_day >= avg_rows_before * " + fmt(1 - c.threshold), "ok_volume");
             }
         }
+        // Warnings are separate columns: a SQLCheckOperator fails only on ok_*.
+        oks.insert(oks.end(), pendingOk_.begin(), pendingOk_.end());
+        if (opt_.checkOnly) {
+            if (oks.empty()) oks.emplace_back("1 = 1", "ok_no_errors");
+        } else {
+            oks.insert(oks.end(), warns_.begin(), warns_.end());
+        }
         std::ostringstream out;
         header(out, enforced);
         out << "WITH m AS (\n    SELECT\n";
@@ -194,6 +234,23 @@ private:
     bool ch_;
     const EmitOptions& opt_;
 
+    std::vector<std::pair<std::string, std::string>> warns_;
+    // A pending flag: ok_<id> for errors; warn_<id> for warnings (collected apart, put after the ok_* columns).
+    void flag(const Check& c, const std::string& cond) {
+        if (c.warn) warns_.emplace_back(cond, "warn_" + c.id);
+        else pendingOk_.emplace_back(cond, "ok_" + c.id);
+    }
+    std::vector<std::pair<std::string, std::string>> pendingOk_;
+    // NOT IN for a subquery; ClickHouse needs GLOBAL when a Distributed table is read.
+    std::string notIn(const Table* other) const {
+        bool global = ch_ && (!t_.distributedOver.empty() || (other && !other->distributedOver.empty()));
+        return global ? " GLOBAL NOT IN " : " NOT IN ";
+    }
+    // Up to 10 offending values (ClickHouse) or one example (PostgreSQL, Greenplum).
+    std::string sample(const std::string& x, const std::string& cond) const {
+        if (ch_) return "groupUniqArrayIf(10)(" + x + ", " + cond + ")";
+        return "min(CASE WHEN " + cond + " THEN " + x + "::text END)";
+    }
     std::string count() const { return ch_ ? "count()" : "count(*)"; }
     std::string today() const { return ch_ ? "today()" : "current_date"; }
     std::string col(const std::string& name) const { return quoteIdent(name, d_); }
@@ -260,7 +317,7 @@ private:
         std::vector<std::pair<std::string, std::vector<std::string>>> lines;
         for (const auto& c : tp_.checks) {
             if (c.enforced) continue;
-            std::string head = c.kind + "|" + c.why;
+            std::string head = c.kind + (c.warn ? " (warning)" : "") + "|" + c.why;
             auto it = std::find_if(lines.begin(), lines.end(), [&](const auto& l) { return l.first == head; });
             if (it == lines.end()) {
                 lines.push_back({head, {}});
@@ -276,17 +333,29 @@ private:
             if (!l.second.empty()) out << " (" << join(l.second, ", ") << ")";
             out << ": " << l.first.substr(bar + 1) << "\n";
         }
+        for (const auto& c : tp_.checks) {
+            for (const auto& d : c.details) out << "--   " << c.columns[0] << ": " << d << "\n";
+        }
         if (!enforced.empty()) {
             out << "-- enforced by the database, not checked here:\n";
             for (const auto& e : enforced) out << "--   " << e << "\n";
         }
         for (const auto& n : tp_.notes) out << "-- not checked: " << n << "\n";
+        bool hasWarn = false;
+        for (const auto& c : tp_.checks) hasWarn = hasWarn || (c.warn && !c.enforced);
         out << "-- Generated by ddl2dq" << (opt_.version.empty() ? "" : " " + opt_.version)
             << ". Every ok_* column must be true (1).\n";
+        if (hasWarn && !opt_.checkOnly)
+            out << "-- warn_* columns are warnings: the data may be wrong, nothing fails. *_sample shows the values.\n";
     }
 };
 
 std::string schemaName(const Table& t) { return t.schema.empty() ? std::string("default") : t.schema; }
+
+// dbt: a warning does not fail the build.
+std::string severity(const Check& c) {
+    return c.warn ? "\n                  config:\n                    severity: warn" : "";
+}
 
 }  // namespace
 
@@ -387,6 +456,16 @@ std::string emitDbt(const Plan& plan, const EmitOptions& opt) {
                     std::vector<std::string> vals;
                     for (const auto& v : c.values) vals.push_back(yamlString(v));
                     addColTest(c.columns[0], "- accepted_values:\n                  values: [" + join(vals, ", ") + "]");
+                } else if (c.kind == "unknown_values") {
+                    std::vector<std::string> vals;
+                    for (const auto& v : c.values) vals.push_back(yamlString(v));
+                    addColTest(c.columns[0], "- accepted_values:\n                  values: [" + join(vals, ", ") + "]" +
+                                                 severity(c));
+                } else if (c.kind == "orphan_values" && c.columns.size() == 1 && c.other &&
+                           std::any_of(plan.tables.begin(), plan.tables.end(),
+                                       [&](const TablePlan& x) { return x.table == c.other; })) {
+                    addColTest(c.columns[0], "- relationships:\n                  to: source('" + schemaName(*c.other) + "', '" +
+                                                 c.other->name + "')\n                  field: " + c.exprs[0] + severity(c));
                 } else {
                     std::string what = c.kind;
                     if (!c.columns.empty() && c.kind != "schema") what += " (" + join(c.columns, ", ") + ")";
@@ -447,7 +526,8 @@ std::map<std::string, std::string> emitSoda(const Plan& plan, const EmitOptions&
             } else if (c.kind == "empty_values") {
                 // NULL goes to missing_*, placeholders to invalid_*: one check per metric and column.
                 bool hasValid = false;
-                for (const auto& x : tp.checks) hasValid |= x.kind == "accepted_values" && x.columns == c.columns;
+                for (const auto& x : tp.checks)
+                    hasValid |= (x.kind == "accepted_values" || x.kind == "unknown_values") && x.columns == c.columns;
                 if (hasValid) continue;  // valid values already reject the placeholders
                 std::string head = c.strict ? "  - invalid_count(" + col + ") = 0:\n"
                                             : "  - invalid_percent(" + col + ") <= " + fmt(c.threshold * 100) + ":\n";
@@ -458,6 +538,23 @@ std::map<std::string, std::string> emitSoda(const Plan& plan, const EmitOptions&
                 std::vector<std::string> vals;
                 for (const auto& v : c.values) vals.push_back(yamlString(v));
                 out << "  - invalid_count(" << col << ") = 0:\n      valid values: [" << join(vals, ", ") << "]\n";
+            } else if (c.kind == "unknown_values") {
+                bool hasValid = false;
+                for (const auto& x : tp.checks) hasValid |= x.kind == "accepted_values" && x.columns == c.columns;
+                if (hasValid) {
+                    notExported.push_back(c.kind + " (" + col + ")");
+                    continue;
+                }
+                std::vector<std::string> vals;
+                for (const auto& v : c.values) vals.push_back(yamlString(v));
+                if (c.warn)
+                    out << "  - invalid_count(" << col << "):\n      valid values: [" << join(vals, ", ") << "]\n"
+                        << "      warn: when > 0\n";
+                else
+                    out << "  - invalid_count(" << col << ") = 0:\n      valid values: [" << join(vals, ", ") << "]\n";
+            } else if (c.kind == "orphan_values" && c.other && schemaName(*c.other) == schemaName(t)) {
+                out << "  - values in (" << join(c.columns, ", ") << ") must exist in " << c.other->name << " ("
+                    << join(c.exprs, ", ") << ")\n";
             } else {
                 notExported.push_back(c.kind);
             }
@@ -557,6 +654,27 @@ std::string explain(const std::string& text, const std::string& lang) {
         {"date column", "колонка даты"},
         {"schedule ", "расписание "},
         {" of DAG ", " DAG "},
+        // value checks
+        {"values known by the code of ", "значения, которые знает код "},
+        {"status-like column", "колонка со статусами или типами"},
+        {"value_columns in dq-rules.yml", "value_columns в dq-rules.yml"},
+        {"references in dq-rules.yml", "references в dq-rules.yml"},
+        {"dictGet returns the default for a missing key", "dictGet вернёт значение по умолчанию для ключа, которого нет"},
+        {"JOIN drops rows without a match", "JOIN отбросит строки без пары"},
+        {"LEFT JOIN gives empty attributes for a missing key", "LEFT JOIN даст пустые атрибуты для ключа, которого нет"},
+        {" without ELSE: an unknown value becomes NULL or the type default",
+         " без ELSE: неизвестное значение станет NULL или значением по умолчанию"},
+        {" without a default: an unknown value becomes NULL or the type default",
+         " без значения по умолчанию: неизвестное значение станет NULL или значением по умолчанию"},
+        {": an unknown value fails the load", ": неизвестное значение уронит загрузку"},
+        {": an unknown value passes as is", ": неизвестное значение пройдёт как есть"},
+        {": an unknown value becomes NULL", ": неизвестное значение станет NULL"},
+        {": an unknown value falls into ELSE", ": неизвестное значение попадёт в ELSE"},
+        {": an unknown value gets the default", ": неизвестное значение получит значение по умолчанию"},
+        {"CAST to Enum", "CAST в Enum"},
+        {"Enum column", "колонка Enum"},
+        {"orphan_values: references ", "orphan_values: references "},
+        {" is not found in the DDL", " — нет в DDL"},
         {" in dq-rules.yml", " в dq-rules.yml"},
     };
     std::string out = text;
@@ -600,6 +718,21 @@ std::string checkText(const Words& w, const Check& c) {
     if (c.kind == "row_count_diff")
         return std::string(w.t("rows ≥ ", "строк ≥ ")) + pct(1 - c.threshold) + w.t(" of the source ", " от источника ") +
                code(c.otherName);
+    if (c.kind == "unknown_values") {
+        std::vector<std::string> vals;
+        for (const auto& v : c.values) vals.push_back(code(v));
+        return col + w.t(" only values the code knows: ", " только значения, которые знает код: ") + join(vals, ", ");
+    }
+    if (c.kind == "new_values")
+        return std::string(w.t("no new values in ", "нет новых значений в ")) + col +
+               w.t(" against the ", " относительно прошлых ") + std::to_string(c.periodDays) + w.t(" days before", " дней");
+    if (c.kind == "orphan_values") {
+        std::vector<std::string> mine, theirs;
+        for (const auto& x : c.columns) mine.push_back(code(x));
+        for (const auto& x : c.exprs) theirs.push_back(code(x));
+        return std::string(w.t("every ", "все ")) + join(mine, ", ") + w.t(" exists in ", " есть в ") + code(c.otherName) +
+               " (" + join(theirs, ", ") + ")";
+    }
     if (c.kind == "volume")
         return std::string(w.t("yesterday's rows ≥ ", "строк за вчера ≥ ")) + pct(1 - c.threshold) +
                w.t(" of the average of ", " от среднего за ") + std::to_string(c.periodDays) + w.t(" days before", " дней до этого");
@@ -652,9 +785,11 @@ std::string emitMarkdown(const Plan& plan, const EmitOptions& opt, const std::st
         for (const auto& c : tp.checks) {
             out << "- [ ] " << checkText(w, c);
             if (c.enforced) out << w.t(" — enforced by the database", " — гарантирует сама БД");
+            if (c.warn && !c.enforced) out << w.t(" — warning", " — предупреждение");
             std::string why = explain(c.why, opt.lang);
             if (!why.empty() && checkText(w, c).find(why) == std::string::npos) out << " <sub>" << why << "</sub>";
             out << "\n";
+            for (const auto& d : c.details) out << "  - <sub>" << explain(d, opt.lang) << "</sub>\n";
         }
         for (const auto& n : tp.notes) out << "- " << w.t("Not checked: ", "Не проверяется: ") << explain(n, opt.lang) << "\n";
         out << "\n";

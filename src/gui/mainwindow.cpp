@@ -99,7 +99,7 @@ defaults:
 roles:
   final:
     max_lag_hours: 24
-  intermediate: []
+  intermediate: [unknown_values, orphan_values]   # checks from the SQL that reads the table
   temp: []
 
 exclude:
@@ -112,6 +112,11 @@ tables:
   #   accepted_values:
   #     status: [new, done]
   #   copy_of: stg.table
+  #   known_values:          # values the code does not list but expects
+  #     status: [draft]
+  #   value_columns: [channel]           # new_values: these columns
+  #   references:                        # orphan_values: join keys
+  #     shop_id: ref.shops.shop_id
   #   skip_checks: [volume]
 )";
 
@@ -617,7 +622,7 @@ void MainWindow::updateGraphUi() {
     } else if (kind == 1) {
         graphPath_->setPlaceholderText(L("Folder with the DAG code"));
         graphHelp_->setText(L("The DAG code is read without running it: table roles (source, final), "
-                              "direct copies and the schedule for the freshness SLA."));
+                              "direct copies, the schedule for the freshness SLA, and the values and joins of the SQL."));
     } else {
         graphPath_->setPlaceholderText("graph.json");
         graphHelp_->setText(L("Made by dag2drawio: dag2drawio PROJECT -f json -o graph.json"));

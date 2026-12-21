@@ -21,6 +21,6 @@ tables:
     accepted_values:
       source: [web, app, shop]
   dm.daily_sales:
-    key: [sale_date, shop_id]
+    key: [sale_date, shop_id, channel, region]
     freshness_column: load_dttm
   crm.customer_events: skip

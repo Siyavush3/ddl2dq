@@ -25,6 +25,9 @@
 | `accepted_values` | только разрешённые значения |
 | `row_count_diff` | копия таблицы не намного меньше источника |
 | `volume` | строк за вчера не намного меньше, чем в среднем |
+| `unknown_values` | только значения, которые знает код пайплайнов |
+| `new_values` | нет значений, которых не было в прошлые дни |
+| `orphan_values` | ключи join есть в справочнике |
 
 Вместо списка можно написать `all` (все) или `none` (ничего).
 
@@ -42,6 +45,7 @@
 | `freshness_grace` | `0.25` | SLA = период расписания × (1 + grace), но не меньше периода + 1 час |
 | `max_lag_hours` | `26` | SLA, когда ничего другого нет (нет DAG, нет правила) |
 | `unique_order_by` | `false` | Считать `ORDER BY` обычного MergeTree уникальным ключом |
+| `new_values_days` | `30` | `new_values`: значения за столько дней до окна считаются известными |
 
 Колонка окна — колонка `PARTITION BY` с датой. Если её нет, окна нет и
 проверки читают всю таблицу. Задать её явно: `window_column` у таблицы.
@@ -72,11 +76,11 @@ roles:
 
 | Роль | Проверки |
 |---|---|
-| `source` | not_empty, schema, not_null, empty_values, freshness, accepted_values |
-| `final` | всё, кроме schema |
-| `intermediate` | ничего |
+| `source` | not_empty, schema, not_null, empty_values, freshness, accepted_values, unknown_values, new_values, orphan_values |
+| `final` | всё, кроме schema и new_values |
+| `intermediate` | unknown_values, orphan_values |
 | `temp` | ничего |
-| `unknown` | not_empty, unique, unmerged, not_null, empty_values, freshness, accepted_values |
+| `unknown` | not_empty, unique, unmerged, not_null, empty_values, freshness, accepted_values, unknown_values, new_values, orphan_values |
 
 ## exclude
 
@@ -124,6 +128,9 @@ tables:
 | `window_days` | Окно в днях для этой таблицы |
 | `where` | Дополнительный фильтр для всех проверок таблицы, текст SQL |
 | `copy_of` | Таблица — копия указанной: включает `row_count_diff` против неё |
+| `known_values` | `unknown_values`: ещё известные значения `{колонка: [a, b]}`, если код их не перечисляет |
+| `value_columns` | `new_values`: эти колонки вместо выбранных по имени |
+| `references` | `orphan_values`: `{колонка: схема.справочник.колонка}`, если join не виден в коде |
 
 ## Откуда берётся SLA свежести
 

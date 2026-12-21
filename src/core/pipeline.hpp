@@ -9,6 +9,7 @@
 
 #include "data.hpp"
 #include "graph.hpp"
+#include "sqlcols.hpp"
 
 namespace dq {
 
@@ -30,6 +31,10 @@ struct PipelineInfo {
     std::set<std::string> readTables, writtenTables;
     // Display names of tables as found in the graph, by key.
     std::map<std::string, std::string> names;
+    // Statements of the project that write tables, with the values and joins they use
+    // (only with project folders: the graph JSON has no SQL).
+    std::vector<WriteQuery> writes;
+    bool haveSql = false;
 
     bool empty() const { return roles.empty() && dags.empty(); }
     std::string role(const std::string& key) const;

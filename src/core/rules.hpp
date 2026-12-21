@@ -21,6 +21,10 @@ namespace dq {
 //   accepted_values  Enum / CHECK (x IN (...)) / values from the rules
 //   row_count_diff   a direct copy has not much fewer rows than its source
 //   volume           rows in the window against the average of previous days
+//   unknown_values   values the code does not know: CASE / multiIf / transform / CAST to Enum / Enum column
+//                    that the SQL of the project maps the column with (needs the project folders)
+//   new_values       values of a status-like column that were not there in the days before
+//   orphan_values    join keys that the reference table (JOIN, dictGet) does not have
 const std::vector<std::string>& allCheckKinds();
 bool isCheckKind(const std::string& name);
 
@@ -39,6 +43,9 @@ struct TableRule {
     std::optional<double> maxLagHours;
     std::string where;  // extra filter for every check of the table
     std::string copyOf;  // row_count_diff: the table is a copy of this one (overrides the graph)
+    std::map<std::string, std::vector<std::string>> knownValues;  // unknown_values: more known values
+    std::optional<std::vector<std::string>> valueColumns;         // new_values: these columns
+    std::map<std::string, std::string> references;                // orphan_values: column -> table.column
 };
 
 struct RoleRule {
@@ -55,6 +62,7 @@ struct Rules {
     double volumeDropMax = 0.5;       // volume: rows may drop at most 50% against the average
     int volumeDays = 7;               // volume: days for the average
     int windowDays = 1;               // checks look at rows from today - N (0: whole table)
+    int newValuesDays = 30;           // new_values: values seen in the N days before the window are known
     double freshnessGrace = 0.25;     // SLA = schedule period * (1 + grace), at least +1 hour
     double defaultMaxLagHours = 26;   // when nothing else gives the SLA
     bool uniqueOrderBy = false;       // ClickHouse MergeTree: treat ORDER BY as a unique key

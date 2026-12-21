@@ -63,6 +63,7 @@ std::string css(const Colors& c) {
       << ".r-temp { background-color: " << c.tmpBg << "; color: " << c.tmpFg << "; }\n"
       << ".r-unknown, .db { background-color: " << c.unkBg << "; color: " << c.unkFg << "; }\n"
       << ".sql { background-color: " << c.sqlBg << "; color: " << c.sqlFg << "; }\n"
+      << ".warn { background-color: " << c.noteBg << "; color: " << c.noteFg << "; }\n"
       << "td.note { background-color: " << c.noteBg << "; color: " << c.noteFg << "; }\n"
       << "td.card { background-color: " << c.card << "; border: 1px solid " << c.border << "; }\n"
       << "code, .kind, .tname { color: " << c.text << "; }\n";
@@ -129,6 +130,9 @@ std::string kindName(const std::string& kind, bool ru) {
         {"accepted_values", "values", "значения"},
         {"row_count_diff", "vs source", "с источником"},
         {"volume", "volume", "объём"},
+        {"unknown_values", "code values", "значения кода"},
+        {"new_values", "new values", "новые значения"},
+        {"orphan_values", "references", "справочники"},
     };
     for (const auto& n : names) {
         if (kind == n[0]) return ru ? n[2] : n[1];
@@ -284,8 +288,12 @@ std::string emitHtml(const Plan& plan, const EmitOptions& opt, const std::string
             o << "<tr><td class=\"cell\" width=\"110\"><span class=\"kind muted\">" << esc(kindName(c.kind, ru))
               << "</span></td><td class=\"cell\">" << richText(what);
             if (!why.empty() && what.find(why) == std::string::npos) o << "<br><span class=\"why\">" << richText(why) << "</span>";
+            for (const auto& d : c.details) o << "<br><span class=\"why\">&middot; " << richText(explain(d, opt.lang)) << "</span>";
             o << "</td><td class=\"cell right\" width=\"60\">"
-              << (c.enforced ? badge("db", t("DB", "БД")) : badge("sql", "SQL")) << "</td></tr>\n";
+              << (c.enforced ? badge("db", t("DB", "БД"))
+                  : c.warn   ? badge("warn", t("warning", "внимание"))
+                             : badge("sql", "SQL"))
+              << "</td></tr>\n";
         }
         o << "</table>\n";
         if (!tp.notes.empty()) {

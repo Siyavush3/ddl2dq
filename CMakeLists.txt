@@ -53,7 +53,8 @@ function(dq_add_cores suffix)
         src/core/emit.cpp
         src/core/pipeline.cpp
         src/core/report.cpp
-        src/core/rules.cpp)
+        src/core/rules.cpp
+        src/core/sqlcols.cpp)
     # src/core goes first: its app.hpp is ddl2dq's, the dag2drawio one is included by path.
     target_include_directories(dq_core${suffix} BEFORE PUBLIC src/core)
     target_link_libraries(dq_core${suffix} PUBLIC d2d_core${suffix})

@@ -5,6 +5,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <functional>
 #include <map>
 #include <set>
 
@@ -150,6 +151,7 @@ class Planner {
 public:
     Planner(const std::vector<Table>& tables, const PipelineInfo& g, const Rules& r) : tables_(tables), g_(g), r_(r) {
         for (const auto& t : tables_) byKey_[t.key()] = &t;
+        collectFacts();
     }
 
     Plan run(const PlanOptions& opt) {
@@ -220,6 +222,366 @@ private:
     static bool sameFamily(Dialect a, Dialect b) {
         return a == b || (isPostgresLike(a) && isPostgresLike(b));
     }
+    // ---------------------------------------------------------------------------------
+    // What the SQL of the project says about values and joins (unknown_values, orphan_values).
+    // ---------------------------------------------------------------------------------
+    struct Use {
+        std::vector<std::string> values;
+        std::string context, fallback, target, column, file, text;
+    };
+    struct ColumnFacts {
+        std::vector<Use> uses;
+        std::vector<std::string> filterValues;
+    };
+    struct Ref {
+        std::vector<std::string> cols, refCols;
+        const Table* ref = nullptr;
+        std::string kind;    // inner, left, dict, rules
+        bool lost = false;   // rows without a match are dropped (not only empty attributes)
+        std::vector<std::string> details;
+    };
+    std::map<const Table*, std::map<std::string, ColumnFacts>> values_;
+    std::map<const Table*, std::vector<Ref>> refs_;
+
+    static void addValue(std::vector<std::string>& v, const std::string& x) {
+        if (std::find(v.begin(), v.end(), x) == v.end()) v.push_back(x);
+    }
+
+    // The DDL table and column of a column reference; local tables go to their Distributed table.
+    bool resolve(const ColumnRef& r, const Table*& table, const Column*& col) const {
+        table = nullptr;
+        col = nullptr;
+        for (const auto& name : r.tables) {
+            const Table* t = findTable(tableKey(name));
+            if (t && !t->storedIn.empty()) {
+                if (const Table* d = findTable(tableKey(t->storedIn))) t = d;
+            }
+            if (!t) continue;
+            const Column* c = t->column(r.column);
+            if (!c) continue;
+            if (table && table != t) return false;  // more than one table has the column
+            table = t;
+            col = c;
+        }
+        return table != nullptr;
+    }
+
+    void keyColumns(const Table& t, std::vector<std::set<std::string>>& keys) const {
+        keys.clear();
+        auto add = [&](const std::vector<std::string>& exprs) {
+            std::set<std::string> k;
+            for (const auto& e : exprs) {
+                for (const auto& c : columnsIn(e, t)) k.insert(toLower(c));
+            }
+            if (!k.empty()) keys.push_back(k);
+        };
+        add(t.primaryKey);
+        for (const auto& u : t.uniqueKeys) add(u);
+        if (t.dialect == Dialect::ClickHouse) add(t.orderBy);
+        for (auto* tr : r_.tableRules(t.key())) {
+            if (!tr->key.empty()) add(tr->key);
+        }
+    }
+
+    bool isKey(const Table& t, const std::vector<std::string>& cols) const {
+        std::set<std::string> c;
+        for (const auto& x : cols) c.insert(toLower(x));
+        std::vector<std::set<std::string>> keys;
+        keyColumns(t, keys);
+        for (const auto& k : keys) {
+            if (k == c) return true;
+        }
+        return false;
+    }
+
+    static bool referenceName(const Table& t) {
+        std::string n = toLower(t.name), s = toLower(t.schema);
+        static const char* const parts[] = {"dim_", "dict", "ref_", "_ref", "lookup", "catalog", "directory", "reference",
+                                            "_types", "_statuses", "mapping", "map_", "sprav", "spr_"};
+        for (const char* p : parts) {
+            if (n.find(p) != std::string::npos) return true;
+        }
+        static const char* const schemas[] = {"dict", "dim", "ref", "reference", "lookup", "nsi", "mdm"};
+        for (const char* p : schemas) {
+            if (s == p) return true;
+        }
+        return false;
+    }
+
+    static std::string fallbackPhrase(const std::string& context, const std::string& fallback) {
+        if (fallback == "error") return ": an unknown value fails the load";
+        if (fallback == "passthrough") return ": an unknown value passes as is";
+        if (fallback == "null") return ": an unknown value becomes NULL";
+        if (fallback == "value" || fallback == "expr")
+            return context == "case" ? ": an unknown value falls into ELSE" : ": an unknown value gets the default";
+        return context == "case" ? " without ELSE: an unknown value becomes NULL or the type default"
+                                 : " without a default: an unknown value becomes NULL or the type default";
+    }
+
+    static std::string contextName(const std::string& context) {
+        if (context == "case") return "CASE";
+        if (context == "enum_cast") return "CAST to Enum";
+        if (context == "enum_target") return "Enum column";
+        return context;  // multiIf, transform
+    }
+
+    void collectFacts() {
+        for (const auto& w : g_.writes) {
+            for (const auto& u : w.values) {
+                const Table* t = nullptr;
+                const Column* c = nullptr;
+                if (!resolve(u.ref, t, c)) continue;
+                ColumnFacts& f = values_[t][toLower(c->name)];
+                if (u.context == "filter") {
+                    for (const auto& v : u.values) addValue(f.filterValues, v);
+                } else {
+                    f.uses.push_back({u.values, u.context, u.fallback, w.target, u.column, w.file, u.text});
+                }
+            }
+            // A column copied as is into an Enum (or CHECK IN) column of the target: other values fail the insert.
+            const Table* target = findTable(tableKey(w.target));
+            if (target && !target->storedIn.empty()) {
+                if (const Table* d = findTable(tableKey(target->storedIn))) target = d;
+            }
+            if (target) {
+                std::vector<const Column*> stored;
+                for (const auto& c : target->columns) {
+                    if (!c.computed) stored.push_back(&c);
+                }
+                for (size_t k = 0; k < w.columns.size(); ++k) {
+                    const OutputColumn& oc = w.columns[k];
+                    if (!oc.direct || oc.refs.size() != 1) continue;
+                    const Column* tc = w.positional ? (k < stored.size() ? stored[k] : nullptr) : target->column(oc.name);
+                    if (!tc || tc->enumValues.empty()) continue;
+                    const Table* st = nullptr;
+                    const Column* sc = nullptr;
+                    if (!resolve(oc.refs[0], st, sc) || !sc->enumValues.empty() || st == target) continue;
+                    values_[st][toLower(sc->name)].uses.push_back(
+                        {tc->enumValues, "enum_target", "error", w.target, tc->name, w.file, oc.expr});
+                }
+            }
+            for (const auto& l : w.joins) joinFacts(w, l);
+        }
+    }
+
+    void joinFacts(const WriteQuery& w, const JoinLink& l) {
+        auto addRef = [&](const Table* f, Ref ref) {
+            auto& list = refs_[f];
+            for (auto& x : list) {
+                if (x.cols == ref.cols && x.ref == ref.ref && x.refCols == ref.refCols) {
+                    x.lost = x.lost || ref.lost;
+                    for (const auto& d : ref.details) addValue(x.details, d);
+                    return;
+                }
+            }
+            list.push_back(std::move(ref));
+        };
+        const std::string where = " (" + w.file + ")";
+        if (l.kind == "dict") {
+            const Table* d = findTable(tableKey(l.joined.empty() ? std::string() : l.joined[0]));
+            if (!d || l.pairs.size() != 1) return;
+            std::vector<std::set<std::string>> keys;
+            keyColumns(*d, keys);
+            if (keys.empty() || keys[0].size() != 1) return;
+            const Column* dk = d->column(*keys[0].begin());
+            const Table* f = nullptr;
+            const Column* fc = nullptr;
+            if (!dk || !resolve(l.pairs[0].first, f, fc) || f == d) return;
+            Ref r;
+            r.cols = {fc->name};
+            r.refCols = {dk->name};
+            r.ref = d;
+            r.kind = "dict";
+            r.details.push_back(w.target + ": " + l.text + where);
+            addRef(f, std::move(r));
+            return;
+        }
+        const Table *a = nullptr, *b = nullptr;
+        std::vector<std::string> ac, bc;
+        for (const auto& p : l.pairs) {
+            const Table *ta = nullptr, *tb = nullptr;
+            const Column *ca = nullptr, *cb = nullptr;
+            if (!resolve(p.first, ta, ca) || !resolve(p.second, tb, cb)) return;
+            if ((a && a != ta) || (b && b != tb) || ta == tb) return;
+            a = ta;
+            b = tb;
+            ac.push_back(ca->name);
+            bc.push_back(cb->name);
+        }
+        if (!a || !b) return;
+        auto joined = [&](const Table* t) {
+            for (const auto& n : l.joined) {
+                const Table* x = findTable(tableKey(n));
+                if (x && !x->storedIn.empty()) {
+                    if (const Table* d = findTable(tableKey(x->storedIn))) x = d;
+                }
+                if (x == t) return true;
+            }
+            return false;
+        };
+        bool aKey = isKey(*a, ac), bKey = isKey(*b, bc);
+        const Table *f = nullptr, *d = nullptr;
+        std::vector<std::string> fc, dc;
+        if (bKey && !aKey) f = a, d = b, fc = ac, dc = bc;
+        else if (aKey && !bKey) f = b, d = a, fc = bc, dc = ac;
+        else if (!aKey && !bKey && joined(b) && referenceName(*b)) f = a, d = b, fc = ac, dc = bc;
+        else if (!aKey && !bKey && joined(a) && referenceName(*a)) f = b, d = a, fc = bc, dc = ac;
+        if (!f) return;
+        Ref r;
+        r.cols = fc;
+        r.refCols = dc;
+        r.ref = d;
+        r.kind = l.kind;
+        // LEFT JOIN keeps the rows of the left side; a fact on the joined side is dropped.
+        r.lost = l.kind != "left" || joined(f);
+        r.details.push_back(w.target + ": " + (l.kind == "left" ? std::string("LEFT JOIN ") : std::string("JOIN ")) +
+                            d->fullName() + " " + l.text + where);
+        addRef(f, std::move(r));
+    }
+
+    static bool statusLike(const Column& c) {
+        if (c.cls != TypeClass::String || c.computed || !c.enumValues.empty()) return false;
+        static const std::set<std::string> yes = {"status", "state",  "type",     "kind",    "category", "channel",
+                                                  "source", "segment", "reason",  "stage",   "tier",     "level",
+                                                  "method", "mode",   "platform", "currency", "country", "gender",
+                                                  "priority", "grade", "class"};
+        static const std::set<std::string> no = {"id", "uuid", "guid", "name", "email", "comment", "description",
+                                                 "text", "payload", "url", "phone", "address", "hash", "json"};
+        bool hit = false;
+        for (const auto& part : d2d::split(toLower(c.name), '_')) {
+            if (no.count(part)) return false;
+            hit = hit || yes.count(part) != 0;
+        }
+        return hit;
+    }
+
+    void valueChecks(const Table& t, TablePlan& tp, const std::vector<const TableRule*>& rules,
+                     const std::function<bool(const char*)>& enabled) {
+        std::map<std::string, std::vector<std::string>> known;
+        std::optional<std::vector<std::string>> valueCols;
+        std::map<std::string, std::string> ruleRefs;
+        for (auto* tr : rules) {
+            for (const auto& kv : tr->knownValues) {
+                for (const auto& v : kv.second) addValue(known[toLower(kv.first)], v);
+            }
+            if (tr->valueColumns) valueCols = tr->valueColumns;
+            for (const auto& kv : tr->references) ruleRefs[kv.first] = kv.second;
+        }
+        std::set<std::string> covered;
+        // unknown_values
+        if (enabled("unknown_values")) {
+            auto it = values_.find(&t);
+            for (const auto& col : t.columns) {
+                const ColumnFacts* f = nullptr;
+                if (it != values_.end()) {
+                    auto fi = it->second.find(toLower(col.name));
+                    if (fi != it->second.end() && !fi->second.uses.empty()) f = &fi->second;
+                }
+                if (!f || !col.enumValues.empty() || col.computed) continue;
+                Check c;
+                c.kind = "unknown_values";
+                c.id = "unknown_" + ident(col.name);
+                c.columns = {col.name};
+                c.strict = true;
+                c.warn = true;
+                std::vector<std::string> targets;
+                for (const auto& u : f->uses) {
+                    for (const auto& v : u.values) addValue(c.values, v);
+                    if (u.fallback == "error") c.warn = false;
+                    addValue(targets, u.target);
+                    std::string at = u.column.empty() ? u.target : u.target + "." + u.column;
+                    addValue(c.details, at + ": " + contextName(u.context) + fallbackPhrase(u.context, u.fallback) +
+                                            " (" + u.file + ")");
+                }
+                for (const auto& v : f->filterValues) addValue(c.values, v);
+                auto kn = known.find(toLower(col.name));
+                if (kn != known.end()) {
+                    for (const auto& v : kn->second) addValue(c.values, v);
+                }
+                c.why = "values known by the code of " + d2d::join(targets, ", ");
+                covered.insert(toLower(col.name));
+                tp.checks.push_back(c);
+            }
+        }
+        // new_values
+        if (enabled("new_values")) {
+            std::vector<const Column*> cols;
+            if (valueCols) {
+                for (const auto& name : *valueCols) {
+                    const Column* col = t.column(name);
+                    if (!col) tp.notes.push_back("new_values: " + name + " is not a column of the table");
+                    else cols.push_back(col);
+                }
+            } else {
+                for (const auto& col : t.columns) {
+                    if (statusLike(col) && !covered.count(toLower(col.name))) cols.push_back(&col);
+                }
+            }
+            if (!cols.empty() && tp.windowColumn.empty()) {
+                tp.notes.push_back("new_values: no date partition column (set window_column in dq-rules.yml)");
+            } else {
+                for (const Column* col : cols) {
+                    Check c;
+                    c.kind = "new_values";
+                    c.id = "new_" + ident(col->name);
+                    c.columns = {col->name};
+                    c.strict = true;
+                    c.warn = true;
+                    c.periodDays = r_.newValuesDays;
+                    c.why = valueCols ? "value_columns in dq-rules.yml" : "status-like column";
+                    tp.checks.push_back(c);
+                }
+            }
+        }
+        // orphan_values
+        if (enabled("orphan_values")) {
+            std::vector<Ref> list;
+            auto it = refs_.find(&t);
+            if (it != refs_.end()) list = it->second;
+            for (const auto& kv : ruleRefs) {
+                const Column* col = t.column(kv.first);
+                size_t dot = kv.second.rfind('.');
+                const Table* d = dot == std::string::npos ? nullptr : findTable(tableKey(kv.second.substr(0, dot)));
+                const Column* dc = d ? d->column(kv.second.substr(dot + 1)) : nullptr;
+                if (!col || !dc) {
+                    tp.notes.push_back("orphan_values: references " + kv.first + ": " + kv.second + " is not found in the DDL");
+                    continue;
+                }
+                Ref r;
+                r.cols = {col->name};
+                r.refCols = {dc->name};
+                r.ref = d;
+                r.kind = "rules";
+                list.erase(std::remove_if(list.begin(), list.end(),
+                                          [&](const Ref& x) { return x.cols == r.cols && x.ref == r.ref; }),
+                           list.end());
+                list.push_back(r);
+            }
+            for (const auto& r : list) {
+                if (!sameFamily(r.ref->dialect, t.dialect)) {
+                    tp.notes.push_back("orphan_values: " + r.ref->fullName() + " is in " + dialectName(r.ref->dialect) +
+                                       ", cannot compare in one query");
+                    continue;
+                }
+                Check c;
+                c.kind = "orphan_values";
+                c.id = "orphan_" + ident(d2d::join(r.cols, "_"));
+                c.columns = r.cols;
+                c.exprs = r.refCols;
+                c.other = r.ref;
+                c.otherName = r.ref->fullName();
+                c.strict = true;
+                c.warn = true;
+                c.details = r.details;
+                if (r.kind == "rules") c.why = "references in dq-rules.yml";
+                else if (r.kind == "dict") c.why = "dictGet returns the default for a missing key";
+                else if (r.lost) c.why = "JOIN drops rows without a match";
+                else c.why = "LEFT JOIN gives empty attributes for a missing key";
+                tp.checks.push_back(c);
+            }
+        }
+    }
+
 
     TablePlan planTable(const Table& t, const std::vector<const TableRule*>& rules) {
         TablePlan tp;
@@ -526,6 +888,7 @@ private:
                 tp.checks.push_back(c);
             }
         }
+        valueChecks(t, tp, rules, enabled);
         return tp;
     }
 

@@ -4,6 +4,27 @@ All notable changes to this project are listed here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- Checks from the SQL of the pipelines (`--project`), so that a new value in a
+  source does not break a mart:
+  - `unknown_values`: only the values the code knows. The values come from
+    `CASE`, `multiIf`, `if` chains, `transform`, `CAST` to `Enum` and `Enum` /
+    `CHECK IN` columns of the target, through CTEs and subqueries. The check
+    runs on the table the code reads. It is an error when an unknown value
+    fails the load, a warning when it falls into `ELSE` or becomes NULL.
+  - `new_values`: status-like columns against their own history
+    (`new_values_days`, 30 by default).
+  - `orphan_values`: join keys that the reference table of a `JOIN` or a
+    `dictGet` does not have.
+- Warnings: `warn_*` columns in the SQL (left out with `--check-only`),
+  `severity: warn` in dbt, `warn:` in SodaCL, a badge in the report. Every
+  value check returns sample values.
+- Rules: `known_values`, `value_columns`, `references`, `new_values_days`.
+- Intermediate tables get the checks from the SQL by default.
+
 ## [0.1.0] - 2026-12-16
 
 First release.

@@ -14,7 +14,8 @@ using d2d::trim;
 const std::vector<std::string>& allCheckKinds() {
     static const std::vector<std::string> k = {"not_empty",      "schema",   "unique",       "unmerged",
                                                "not_null",       "empty_values", "freshness", "accepted_values",
-                                               "row_count_diff", "volume"};
+                                               "row_count_diff", "volume", "unknown_values", "new_values",
+                                               "orphan_values"};
     return k;
 }
 
@@ -46,14 +47,18 @@ bool globMatch(const std::string& pattern, const std::string& text) {
 
 Rules Rules::defaults() {
     Rules r;
-    r.roles["source"].checks = {"not_empty", "schema", "not_null", "empty_values", "freshness", "accepted_values"};
-    r.roles["final"].checks = {"not_empty",    "unique",    "unmerged",        "not_null",       "empty_values",
-                               "freshness",    "accepted_values", "row_count_diff", "volume"};
-    r.roles["intermediate"].checks = {};
+    // unknown_values and orphan_values come from the code that reads the table: every role gets them,
+    // except temporary tables. new_values watches the input: sources and tables outside the graph.
+    r.roles["source"].checks = {"not_empty",       "schema",         "not_null",   "empty_values", "freshness",
+                                "accepted_values", "unknown_values", "new_values", "orphan_values"};
+    r.roles["final"].checks = {"not_empty",       "unique",         "unmerged", "not_null",       "empty_values",
+                               "freshness",       "accepted_values", "row_count_diff", "volume", "unknown_values",
+                               "orphan_values"};
+    r.roles["intermediate"].checks = {"unknown_values", "orphan_values"};
     r.roles["temp"].checks = {};
     // Tables that are not in the graph (or no graph was given): checks of a single table.
-    r.roles["unknown"].checks = {"not_empty", "unique",    "unmerged",       "not_null",
-                                 "empty_values", "freshness", "accepted_values"};
+    r.roles["unknown"].checks = {"not_empty",       "unique",         "unmerged",   "not_null",     "empty_values",
+                                 "freshness",       "accepted_values", "unknown_values", "new_values", "orphan_values"};
     return r;
 }
 
@@ -159,6 +164,8 @@ private:
                 if (number(val, d, key)) r_.volumeDays = std::max(1, static_cast<int>(d));
             } else if (key == "window_days") {
                 if (number(val, d, key)) r_.windowDays = std::max(0, static_cast<int>(d));
+            } else if (key == "new_values_days") {
+                if (number(val, d, key)) r_.newValuesDays = std::max(1, static_cast<int>(d));
             } else if (key == "freshness_grace") {
                 if (number(val, d, key)) r_.freshnessGrace = d;
             } else if (key == "max_lag_hours") {
@@ -245,6 +252,12 @@ private:
                     t.copyOf = trim(x.str());
                 } else if (key == "where") {
                     t.where = trim(x.str());
+                } else if (key == "known_values") {
+                    for (const auto& [col, vals] : x.keys) t.knownValues[col] = vals.strings();
+                } else if (key == "value_columns") {
+                    t.valueColumns = x.strings();
+                } else if (key == "references") {
+                    for (const auto& [col, ref] : x.keys) t.references[col] = trim(ref.str());
                 } else {
                     warn(x, "unknown key 'tables." + name + "." + key + "'");
                 }

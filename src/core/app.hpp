@@ -36,6 +36,7 @@ struct RunResult {
     int skipped = 0;
     int graphTables = 0;  // tables known from the graph
     int dags = 0;
+    int sqlWrites = 0;    // statements of the projects that write tables
     std::vector<std::string> written;  // files written
     std::vector<std::string> warnings;
 };

@@ -45,14 +45,26 @@ CREATE TABLE IF NOT EXISTS dm.daily_sales
 (
     sale_date    Date,
     shop_id      UInt32,
+    channel      LowCardinality(String),
+    region       LowCardinality(String),
     orders_cnt   UInt64,
     revenue      Decimal(18, 2),
     load_dttm    DateTime DEFAULT now()
 )
 ENGINE = MergeTree
 PARTITION BY toYYYYMM(sale_date)
-ORDER BY (sale_date, shop_id)
+ORDER BY (sale_date, shop_id, channel, region)
 COMMENT 'Sales by shop and day';
+
+-- Reference table: the region of each customer, read with LEFT JOIN by daily_sales.
+CREATE TABLE IF NOT EXISTS dict.customer_regions
+(
+    customer_id  UInt64,
+    region_name  LowCardinality(String),
+    updated_at   DateTime
+)
+ENGINE = ReplacingMergeTree(updated_at)
+ORDER BY customer_id;
 
 -- Not used by any pipeline in the examples: gets single-table checks only.
 CREATE TABLE IF NOT EXISTS raw.events

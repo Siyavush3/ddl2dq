@@ -835,6 +835,229 @@ TEST(emit_html_report_and_russian_reasons) {
 // ---------------------------------------------------------------------------
 // Whole run on the examples
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Values the code knows, new values, references
+// ---------------------------------------------------------------------------
+const ValueUse* findUse(const WriteQuery& w, const std::string& column, const std::string& context) {
+    for (const auto& u : w.values) {
+        if (u.ref.column == column && u.context == context) return &u;
+    }
+    return nullptr;
+}
+
+TEST(sql_values_and_joins) {
+    auto ws = parseWrites(R"(
+WITH o AS (SELECT order_id, status, source, kind FROM stg.orders WHERE status NOT IN ('test'))
+INSERT INTO dm.sales (order_id, status_group, channel, region, pay, kind, flag, one)
+SELECT o.order_id,
+       CASE WHEN o.status IN ('paid', 'shipped') THEN 'done' WHEN o.status = 'cancelled' THEN 'lost' END AS g,
+       multiIf(o.source = 'web', 'online', o.source = 'app', 'online', 'other') AS ch,
+       dictGet('dict.regions', 'name', o.region_id) AS region,
+       CAST(o.pay_type AS Enum8('card' = 1, 'cash' = 2)) AS pay,
+       transform(o.kind, ['a', 'b'], ['x', 'y']) AS kind,
+       if(o.mode = 'x', 1, if(o.mode = 'y', 2, throwIf(1))) AS flag,
+       sum(CASE WHEN o.status = 'paid' THEN o.amount ELSE 0 END) AS one
+FROM o
+LEFT JOIN ref.shops s ON s.shop_id = o.shop_id AND s.active = 1
+INNER JOIN ref.currencies USING (currency)
+WHERE CASE o.status WHEN 'paid' THEN 1 WHEN 'new' THEN 0 ELSE NULL END = 1
+)", "f.sql");
+    CHECK_EQ(ws.size(), static_cast<size_t>(1));
+    if (ws.empty()) return;
+    const WriteQuery& w = ws[0];
+    // The CTE column is the source column itself: the values go to stg.orders.status.
+    const ValueUse* c = findUse(w, "status", "case");
+    CHECK(c != nullptr);
+    if (c) {
+        CHECK_EQ(joined(c->ref.tables), std::string("stg.orders"));
+        CHECK_EQ(c->fallback, std::string("none"));
+        CHECK_EQ(c->column, std::string("status_group"));  // renamed by the INSERT column list
+        CHECK_HAS(joined(c->values), "paid,shipped,cancelled");
+    }
+    const ValueUse* m = findUse(w, "source", "multiIf");
+    CHECK(m && m->fallback == "value" && joined(m->values) == "web,app");
+    const ValueUse* t = findUse(w, "kind", "transform");
+    CHECK(t && t->fallback == "passthrough" && joined(t->values) == "a,b");
+    const ValueUse* e = findUse(w, "pay_type", "enum_cast");
+    CHECK(e && e->fallback == "error" && joined(e->values) == "card,cash");
+    const ValueUse* ifs = findUse(w, "mode", "multiIf");
+    CHECK(ifs && ifs->fallback == "error" && joined(ifs->values) == "x,y");
+    // CASE with a single branch (sum of paid) is not a mapping of the values.
+    int cases = 0;
+    for (const auto& u : w.values) cases += u.context == "case" && u.ref.column == "status";
+    CHECK_EQ(cases, 2);  // the mapping and the simple CASE in WHERE
+    const ValueUse* f = findUse(w, "status", "filter");
+    CHECK(f && joined(f->values) == "test");
+    // Joins: LEFT JOIN on shop_id, INNER JOIN USING, dictGet.
+    std::vector<std::string> kinds;
+    for (const auto& j : w.joins) kinds.push_back(j.kind);
+    CHECK_EQ(joined(kinds), std::string("dict,left,inner"));
+    for (const auto& j : w.joins) {
+        if (j.kind == "left") {
+            CHECK_EQ(j.pairs.size(), static_cast<size_t>(1));  // s.active = 1 is not a pair
+            CHECK_EQ(joined(j.joined), std::string("ref.shops"));
+            CHECK_EQ(j.pairs[0].first.column, std::string("shop_id"));
+        }
+        if (j.kind == "inner") CHECK_EQ(j.pairs[0].second.column, std::string("currency"));
+        if (j.kind == "dict") CHECK_EQ(j.pairs[0].first.column, std::string("region_id"));
+    }
+    // A negative branch handles every other value: no mapping.
+    auto neg = parseWrites("INSERT INTO t SELECT CASE WHEN s = 'a' THEN 1 WHEN s = 'b' THEN 2 WHEN s NOT IN ('c') THEN 3 END "
+                           "FROM src",
+                           "g.sql");
+    CHECK(!neg.empty() && findUse(neg[0], "s", "case") == nullptr);
+    // Simple CASE and PostgreSQL casts.
+    auto pg = parseWrites("INSERT INTO t (a) SELECT CASE x.s WHEN 'a'::text THEN 1 WHEN 'b'::text THEN 2 ELSE 0 END FROM src x",
+                          "h.sql");
+    const ValueUse* sc = pg.empty() ? nullptr : findUse(pg[0], "s", "case");
+    CHECK(sc && sc->fallback == "value" && joined(sc->values) == "a,b" && sc->column == "a");
+}
+
+const char* const kValuesDdl = R"(
+CREATE TABLE stg.orders (
+    order_id    bigint PRIMARY KEY,
+    customer_id bigint,
+    shop_id     int,
+    status      varchar(20),
+    pay_type    text,
+    order_type  text,
+    order_date  date NOT NULL
+) DISTRIBUTED BY (order_id) PARTITION BY RANGE (order_date) (DEFAULT PARTITION other);
+CREATE TABLE ref.shops (shop_id int PRIMARY KEY, shop_name text);
+CREATE TABLE crm.customers (customer_id bigint PRIMARY KEY, segment text);
+CREATE TABLE dm.sales (
+    order_id     bigint,
+    status_group text,
+    pay_type     text CHECK (pay_type IN ('card', 'cash')),
+    shop_name    text
+);
+)";
+
+TEST(plan_value_checks) {
+    auto ts = ddl(kValuesDdl, Dialect::Greenplum);
+    PipelineInfo g;
+    g.haveSql = true;
+    g.writes = parseWrites(R"(
+INSERT INTO dm.sales (order_id, status_group, pay_type, shop_name)
+SELECT o.order_id,
+       CASE WHEN o.status = 'paid' THEN 'done' WHEN o.status IN ('cancelled', 'refunded') THEN 'lost' ELSE 'other' END,
+       o.pay_type,
+       s.shop_name
+FROM stg.orders o
+JOIN ref.shops s ON s.shop_id = o.shop_id
+LEFT JOIN crm.customers c ON o.customer_id = c.customer_id
+WHERE o.status <> 'test'
+)", "dags/sql/sales.sql");
+    Rules r = Rules::defaults();
+    std::string err;
+    std::vector<std::string> w;
+    CHECK(loadRules(R"(
+defaults:
+  new_values_days: 14
+tables:
+  stg.orders:
+    known_values:
+      status: [draft]
+)", r, err, w));
+    Plan p = makePlan(ts, g, r);
+    const TablePlan* o = findPlan(p, "stg.orders");
+    CHECK(o != nullptr);
+    if (!o) return;
+    const Check* st = findCheck(*o, "unknown_status");
+    CHECK(st != nullptr);
+    if (st) {
+        // CASE values, the filter value and the rules.
+        CHECK_EQ(joined(st->values), std::string("paid,cancelled,refunded,test,draft"));
+        CHECK(st->warn);
+        CHECK_HAS(joined(st->details), "dm.sales.status_group: CASE: an unknown value falls into ELSE (dags/sql/sales.sql:2)");
+    }
+    // Copied into a CHECK (... IN ...) column: another value fails the insert.
+    const Check* pay = findCheck(*o, "unknown_pay_type");
+    CHECK(pay && !pay->warn && joined(pay->values) == "card,cash");
+    CHECK_HAS(pay ? joined(pay->details) : std::string(), "Enum column: an unknown value fails the load");
+    // References: INNER JOIN with the shops (rows are dropped), LEFT JOIN with the customers.
+    const Check* shop = findCheck(*o, "orphan_shop_id");
+    CHECK(shop && shop->otherName == "ref.shops" && shop->why == "JOIN drops rows without a match");
+    const Check* cust = findCheck(*o, "orphan_customer_id");
+    CHECK(cust && cust->why == "LEFT JOIN gives empty attributes for a missing key");
+    // order_type: a status-like column without code: new values against the history.
+    const Check* nv = findCheck(*o, "new_order_type");
+    CHECK(nv && nv->periodDays == 14 && nv->warn);
+    CHECK(findCheck(*o, "new_status") == nullptr);  // covered by unknown_values
+    // The reference tables are keyed by the join columns: no checks of their own from the joins.
+    const TablePlan* shops = findPlan(p, "ref.shops");
+    CHECK(!shops || findCheck(*shops, "orphan_shop_id") == nullptr);
+
+    // SQL: warnings are warn_* columns, errors ok_*; --check-only keeps only ok_*.
+    EmitOptions eo;
+    std::string sql = emitSql(*o, eo);
+    CHECK_HAS(sql, "coalesce(sum(CASE WHEN status IS NOT NULL AND status NOT IN ('paid', 'cancelled', 'refunded', 'test', 'draft') THEN 1 ELSE 0 END), 0) AS unknown_status");
+    CHECK_HAS(sql, "unknown_status = 0 AS warn_unknown_status");
+    CHECK_HAS(sql, "unknown_pay_type = 0 AS ok_unknown_pay_type");
+    CHECK_HAS(sql, "shop_id NOT IN (SELECT shop_id FROM ref.shops)");
+    CHECK_HAS(sql, "order_type NOT IN (SELECT DISTINCT order_type FROM stg.orders WHERE order_date >= current_date - 15 AND order_date < current_date - 1");
+    CHECK_HAS(sql, "min(CASE WHEN status IS NOT NULL");
+    eo.checkOnly = true;
+    std::string only = emitSql(*o, eo);
+    CHECK_NOT_HAS(only, "warn_");
+    CHECK_HAS(only, "AS ok_unknown_pay_type");
+
+    // dbt and SodaCL: warnings do not fail.
+    std::string dbt = emitDbt(p, eo);
+    CHECK_HAS(dbt, "- relationships:\n                  to: source('ref', 'shops')\n                  field: shop_id\n"
+                   "                  config:\n                    severity: warn");
+    auto soda = emitSoda(p, eo);
+    CHECK_HAS(soda["stg.yml"], "  - invalid_count(status):\n      valid values: ['paid', 'cancelled', 'refunded', 'test', 'draft']\n      warn: when > 0");
+    // Markdown in Russian.
+    eo.lang = "ru";
+    std::string md = emitMarkdown(p, eo, "");
+    CHECK_HAS(md, "`status` только значения, которые знает код: `paid`");
+    CHECK_HAS(md, "— предупреждение");
+    CHECK_HAS(md, "неизвестное значение попадёт в ELSE");
+    CHECK_HAS(md, "все `shop_id` есть в `ref.shops` (`shop_id`)");
+}
+
+TEST(plan_value_checks_clickhouse) {
+    auto ts = ddl(R"(
+CREATE TABLE raw.events (event_date Date, user_id UInt64, event_type LowCardinality(String), user_name String,
+                         platform Enum8('ios' = 1, 'web' = 2))
+ENGINE = MergeTree PARTITION BY event_date ORDER BY (event_date, user_id);
+CREATE TABLE raw.clicks (user_id UInt64, click_kind String) ENGINE = MergeTree ORDER BY user_id;
+CREATE TABLE dict.users (user_id UInt64, country String) ENGINE = ReplacingMergeTree ORDER BY user_id;
+)");
+    PipelineInfo g;
+    g.haveSql = true;
+    g.writes = parseWrites(R"(
+INSERT INTO dm.events
+SELECT event_date, dictGet('dict.users', 'country', user_id) AS country, platform FROM raw.events
+)", "e.sql");
+    Rules r = Rules::defaults();
+    std::string err;
+    std::vector<std::string> w;
+    CHECK(loadRules("tables:\n  raw.clicks:\n    value_columns: [click_kind]\n    references:\n      user_id: dict.users.user_id\n",
+                    r, err, w));
+    Plan p = makePlan(ts, g, r);
+    const TablePlan* ev = findPlan(p, "raw.events");
+    CHECK(ev != nullptr);
+    if (!ev) return;
+    // event_type is status-like; user_name is not; platform is an Enum (the database checks it).
+    CHECK(findCheck(*ev, "new_event_type") != nullptr);
+    CHECK(findCheck(*ev, "new_user_name") == nullptr);
+    CHECK(findCheck(*ev, "new_platform") == nullptr);
+    const Check* d = findCheck(*ev, "orphan_user_id");
+    CHECK(d && d->otherName == "dict.users" && d->why == "dictGet returns the default for a missing key");
+    std::string sql = emitSql(*ev, EmitOptions());
+    CHECK_HAS(sql, "groupUniqArrayIf(10)(event_type, event_type IS NOT NULL AND event_type NOT IN (SELECT DISTINCT event_type FROM raw.events WHERE event_date >= today() - 31 AND event_date < today() - 1");
+    // raw.clicks: no date column for the history; the reference comes from the rules.
+    const TablePlan* cl = findPlan(p, "raw.clicks");
+    CHECK(cl != nullptr);
+    if (!cl) return;
+    CHECK(findCheck(*cl, "new_click_kind") == nullptr);
+    CHECK_HAS(joined(cl->notes), "new_values: no date partition column");
+    const Check* ref = findCheck(*cl, "orphan_user_id");
+    CHECK(ref && ref->why == "references in dq-rules.yml");
+}
+
 TEST(run_examples_graph_and_project_agree) {
     namespace fs = std::filesystem;
     std::string ex = sourceDir() + "/examples";
@@ -857,8 +1080,20 @@ TEST(run_examples_graph_and_project_agree) {
     b.projects = {ex + "/pipelines"};
     RunResult rb;
     CHECK(run(b, rb, err, nullptr, &mdProject));
-    CHECK_EQ(mdGraph, mdProject);
-    CHECK_EQ(ra.tables, 6);
+    // The graph has no SQL: the project adds the checks of the values the code knows.
+    CHECK_EQ(ra.tables, 7);
+    CHECK_EQ(rb.tables, 8);
+    CHECK_HAS(mdProject, "`source` only values the code knows: `web`, `app`, `shop` — warning");
+    CHECK_HAS(mdProject, "every `customer_id` exists in `dict.customer_regions` (`customer_id`) — warning");
+    CHECK_NOT_HAS(mdGraph, "values the code knows");
+    // Everything else is the same.
+    auto section = [](const std::string& md, const std::string& table) {
+        size_t a = md.find("### `" + table + "`");
+        size_t b = std::min(md.find("###", a + 4), md.find("<details>", a + 4));
+        return a == std::string::npos ? std::string() : md.substr(a, b == std::string::npos ? std::string::npos : b - a);
+    };
+    for (const char* t : {"raw.orders", "dm.orders", "dm.daily_sales", "raw.events", "mart.customer_ltv", "dict.customer_regions"})
+        CHECK_EQ(section(mdGraph, t), section(mdProject, t));
     CHECK_HAS(mdGraph, "`raw.orders_local`: local table, checked through raw.orders");
     CHECK_HAS(mdGraph, "`mart.customer_ltv_tmp`: temp table");
     CHECK_HAS(mdGraph, "rows ≥ 50% of the source `stg.orders`");

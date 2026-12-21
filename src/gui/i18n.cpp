@@ -54,10 +54,10 @@ const QHash<QString, QString>& russian() {
         add("Without a graph every table gets the checks of a single table.",
             "Без графа каждая таблица получает проверки одной таблицы.");
         add("Folder with the DAG code", "Папка с кодом DAG");
-        add("The DAG code is read without running it: table roles (source, final), direct copies and the schedule "
-            "for the freshness SLA.",
-            "Код DAG читается без запуска: роли таблиц (источник, витрина), прямые копии и расписание для SLA "
-            "свежести.");
+        add("The DAG code is read without running it: table roles (source, final), direct copies, the schedule "
+            "for the freshness SLA, and the values and joins of the SQL.",
+            "Код DAG читается без запуска: роли таблиц (источник, витрина), прямые копии, расписание для SLA "
+            "свежести, значения и join-ы из SQL.");
         add("Made by dag2drawio: dag2drawio PROJECT -f json -o graph.json",
             "Делается в dag2drawio: dag2drawio ПРОЕКТ -f json -o graph.json");
         // 3. Policy

@@ -35,6 +35,13 @@ ddl2dq turns that into checks, so a reviewer sees them in the same pull request.
   freshness SLA from the DAG schedule, row counts against the source for direct
   copies, the daily volume of final tables. The graph comes from the built-in
   [dag2drawio](https://github.com/Siyavush3/dag2drawio) core or from its JSON.
+* **From the SQL of the pipelines.** A new status in the source should not
+  break a mart. ddl2dq reads how the code maps each column (`CASE`, `multiIf`,
+  `transform`, `CAST` to `Enum`, an `Enum` column of the target) and checks that
+  only the values the code knows arrive. A status-like column without such code
+  is checked against its own history: no values that were not there in the 30
+  days before. Join keys are checked against the reference table of the `JOIN`
+  or `dictGet`. No access to the data is needed to build these checks.
 * **With a reason for each check.** Every check says where it came from:
   "`PRIMARY KEY`", "ReplacingMergeTree merges rows by ORDER BY (order_id)",
   "schedule `0 3 * * *` + 25%". Checks that the database already enforces are
@@ -185,13 +192,26 @@ From the graph (dag2drawio JSON or `--project`):
 | Freshness SLA | The DAG schedule period + 25% (`0 3 * * *` → 30 h, `@hourly` → 2 h) |
 | Volume | Rows of yesterday against the average of the 7 days before (final tables) |
 
+From the SQL of the pipelines (`--project` only: the graph JSON has no SQL):
+
+| Check | Rule |
+|---|---|
+| Values the code knows (`unknown_values`) | The code maps the column with `CASE` (two branches or more), `multiIf`, an `if` chain, `transform`, `CAST` to `Enum`, or copies it into an `Enum` / `CHECK IN` column. The check runs on the table the code reads, before the mart is loaded. A warning when an unknown value goes to `ELSE` or becomes NULL; an error when it fails the load (`CAST` to `Enum`, `Enum` column, `throwIf`) |
+| New values (`new_values`) | Status-like text columns (`status`, `type`, `kind`, `category`, `channel`, `source`, `segment` ...) or `value_columns` in the rules: values of the window that were not there in the 30 days before. A warning |
+| References (`orphan_values`) | `JOIN` with a table keyed by the join columns (or named like a reference: `dim_`, `dict`, `ref_` ...), `dictGet`, or `references` in the rules: keys that the reference table does not have. A warning: `JOIN` drops such rows, `LEFT JOIN` and `dictGet` give empty attributes |
+
+Warnings are separate `warn_*` columns in the SQL (`--check-only` leaves them
+out), `severity: warn` in dbt and `warn:` in SodaCL. Each value check also
+returns up to 10 offending values (`*_sample`).
+
 What each role gets by default:
 
 | Role | Checks |
 |---|---|
-| source | contract: not empty, schema, NULL, placeholders, freshness, accepted values |
+| source | contract: not empty, schema, NULL, placeholders, freshness, accepted values, values the code knows, new values, references |
 | final | integrity and volume: everything except schema |
-| intermediate, temp | nothing |
+| intermediate | only the checks from the SQL: values the code knows, references |
+| temp | nothing |
 | not in the graph | single-table checks |
 
 Checks that the database already enforces (`NOT NULL`, `PRIMARY KEY` in
@@ -251,6 +271,10 @@ The reference (in Russian): [docs/ru/rules.md](docs/ru/rules.md).
 - The graph comes from static analysis of the DAG code (see
   [dag2drawio](https://github.com/Siyavush3/dag2drawio)). Tables built from
   variables at run time may be missing from it.
+- The value checks see the values written in the SQL. Values that come from
+  a table, a UDF, a dbt macro or SQL built in Python at run time are not seen:
+  add them with `known_values` or `references`. `CREATE DICTIONARY` is not read:
+  `dictGet` is checked when a table with the dictionary name is in the DDL.
 - Thresholds are defaults. Tune them in `dq-rules.yml` for your data.
 
 ## Build from source
